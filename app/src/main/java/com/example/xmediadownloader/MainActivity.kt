@@ -3,6 +3,7 @@ package com.example.xmediadownloader
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ClipboardManager
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -46,9 +47,11 @@ import org.json.JSONObject
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 class MainActivity : AppCompatActivity() {
 
@@ -85,7 +88,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvLogPreview: TextView
 
     // Runtime & Persistent State
-    private val sessionSeenKeys = mutableSetOf<String>()
+    private val inFlightKeys = ConcurrentHashMap.newKeySet<String>()
+    private val batchDiscoveredKeys = ConcurrentHashMap.newKeySet<String>()
     private val queueEntries = mutableListOf<QueueEntry>()
     private val downloadedHistoryMap = linkedMapOf<String, HistoryRecord>()
 
@@ -95,10 +99,13 @@ class MainActivity : AppCompatActivity() {
     private var currentPageFinished = false
     private var isSyncingDelayInputs = false
 
-    // Session-only override when user selects "Yes, this one time"
-    private var allowDuplicatesThisSession = false
+    // Duplicate Handling State
+    private var allowDuplicatesForCurrentBatch = false
+    private var allowNextSingleDuplicateOnce = false
+    private val pendingDuplicatePrompts = ArrayDeque<PendingDuplicateItem>()
+    private var isDuplicateDialogShowing = false
 
-    // Storage capacity monitor state
+    // Storage Capacity Monitor State
     private var storageMonitorJob: Job? = null
     private var storageDialog: AlertDialog? = null
     private var isStorageDialogDismissedByUser = false
@@ -121,7 +128,8 @@ class MainActivity : AppCompatActivity() {
         val type: String,
         val fileName: String,
         val fileSizeBytes: Long,
-        val timestamp: Long
+        val timestamp: Long,
+        val redownloadCount: Int = 0
     )
 
     data class QueueEntry(
@@ -134,7 +142,16 @@ class MainActivity : AppCompatActivity() {
         var detailMessage: String,
         var retryCount: Int = 0,
         var isStorageError: Boolean = false,
+        var isApprovedDuplicate: Boolean = false,
         var timestamp: Long = System.currentTimeMillis()
+    )
+
+    data class PendingDuplicateItem(
+        val mediaKey: String,
+        val mediaUrl: String,
+        val folder: String,
+        val type: String,
+        val existingRecord: HistoryRecord
     )
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -257,8 +274,102 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 2. LONG-TERM LOCAL STORAGE & DUPLICATE DETECTION
+    // 2. DETERMINISTIC NAMING, LONG-TERM MEMORY & ANTI-DUPLICATION
     // =========================================================================
+    private fun extractCanonicalMediaKey(url: String, type: String): String {
+        if (type == "video") {
+            val vidId = Regex("/(?:ext_tw_video|amplify_video|tweet_video|med)/(\\d+)/").find(url)?.groupValues?.get(1)
+            if (!vidId.isNullOrBlank()) return "vid:$vidId"
+        } else {
+            val imgId = Regex("/media/([A-Za-z0-9_-]+)").find(url)?.groupValues?.get(1)
+            if (!imgId.isNullOrBlank()) return "img:$imgId"
+        }
+        return "$type:${shortSha256(url.substringBefore("?"))}"
+    }
+
+    private fun shortSha256(input: String): String {
+        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
+        return digest.take(8).joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * Generates a clean, deterministic filename tied directly to the X Media ID:
+     * - Images: <Username>_<MediaID>.<ext>  (e.g., nasa_Gabc123XYZ.jpg)
+     * - Videos: <Username>_vid_<VideoID>.mp4 (e.g., nasa_vid_186204918273645.mp4)
+     * - Approved duplicate redownloads append _dup<N> so they never collide on disk.
+     */
+    private fun buildDeterministicFileName(
+        folder: String,
+        canonicalKey: String,
+        mediaUrl: String,
+        type: String,
+        duplicateCopyNumber: Int = 0
+    ): String {
+        val cleanFolder = folder.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "Link" }
+        val ext = if (type == "video") {
+            "mp4"
+        } else {
+            Regex("format=(jpg|png|webp)").find(mediaUrl)?.groupValues?.get(1)
+                ?: Regex("\\.(jpg|png|webp)(?:\\?|$)", RegexOption.IGNORE_CASE).find(mediaUrl)?.groupValues?.get(1)?.lowercase()
+                ?: "jpg"
+        }
+
+        val idPart = when {
+            canonicalKey.startsWith("vid:") -> "vid_${canonicalKey.removePrefix("vid:")}"
+            canonicalKey.startsWith("img:") -> canonicalKey.removePrefix("img:")
+            else -> canonicalKey.substringAfter(":")
+        }.replace(Regex("[^A-Za-z0-9_-]"), "_")
+
+        val dupSuffix = if (duplicateCopyNumber > 0) "_dup$duplicateCopyNumber" else ""
+        return "${cleanFolder}_${idPart}${dupSuffix}.$ext"
+    }
+
+    /**
+     * Cross-checks physical storage in Downloads/XMedia/<folder>/<Videos|Pictures>/
+     * to catch existing files even if the JSON database was reset or migrated.
+     */
+    private fun findExistingFileSizeOnDisk(folder: String, type: String, expectedFileName: String): Long {
+        val subFolder = if (type == "video") "Videos" else "Pictures"
+        val minValidBytes = if (type == "video") 4096L else 512L
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/XMedia/$folder/$subFolder/"
+            val projection = arrayOf(
+                MediaStore.Downloads._ID,
+                MediaStore.Downloads.DISPLAY_NAME,
+                MediaStore.Downloads.SIZE
+            )
+            val selection = "${MediaStore.Downloads.RELATIVE_PATH} = ? AND ${MediaStore.Downloads.DISPLAY_NAME} = ?"
+            val selectionArgs = arrayOf(relativePath, expectedFileName)
+
+            try {
+                contentResolver.query(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val sizeIdx = cursor.getColumnIndex(MediaStore.Downloads.SIZE)
+                        val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                        if (size >= minValidBytes) return size
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        } else {
+            val targetFile = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "XMedia/$folder/$subFolder/$expectedFileName"
+            )
+            if (targetFile.exists() && targetFile.length() >= minValidBytes) {
+                return targetFile.length()
+            }
+        }
+        return -1L
+    }
+
     private fun loadLongTermHistory() {
         downloadedHistoryMap.clear()
         if (!historyFile.exists()) return
@@ -274,12 +385,12 @@ class MainActivity : AppCompatActivity() {
                     type = obj.optString("type", "image"),
                     fileName = obj.optString("fileName"),
                     fileSizeBytes = obj.optLong("fileSizeBytes", 0L),
-                    timestamp = obj.optLong("timestamp", 0L)
+                    timestamp = obj.optLong("timestamp", 0L),
+                    redownloadCount = obj.optInt("redownloadCount", 0)
                 )
             }
-            // Load recent verified entries into Queue display without re-checking old files
+            // Populate Queue view with recent verified items (no re-checking old downloads)
             downloadedHistoryMap.values.toList().takeLast(50).reversed().forEach { rec ->
-                val sizeLabel = formatBytes(rec.fileSizeBytes)
                 queueEntries.add(
                     QueueEntry(
                         mediaKey = rec.mediaKey,
@@ -288,7 +399,7 @@ class MainActivity : AppCompatActivity() {
                         folder = rec.folder,
                         type = rec.type,
                         status = "SAVED",
-                        detailMessage = "Verified ($sizeLabel)",
+                        detailMessage = "Verified (${formatBytes(rec.fileSizeBytes)})",
                         timestamp = rec.timestamp
                     )
                 )
@@ -311,6 +422,7 @@ class MainActivity : AppCompatActivity() {
                     put("fileName", rec.fileName)
                     put("fileSizeBytes", rec.fileSizeBytes)
                     put("timestamp", rec.timestamp)
+                    put("redownloadCount", rec.redownloadCount)
                 }
                 arr.put(obj)
             }
@@ -320,53 +432,123 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun extractCanonicalMediaKey(url: String, type: String): String {
-        if (type == "video") {
-            val vidId = Regex("/(?:ext_tw_video|amplify_video|tweet_video|med)/(\\d+)/").find(url)?.groupValues?.get(1)
-            if (!vidId.isNullOrBlank()) return "vid:$vidId"
-        } else {
-            val imgId = Regex("/media/([A-Za-z0-9_-]+)").find(url)?.groupValues?.get(1)
-            if (!imgId.isNullOrBlank()) return "img:$imgId"
-        }
-        return "$type:${url.substringBefore("?")}"
+    // =========================================================================
+    // 3. 4-OPTION DUPLICATE FILE POP-UP ("No", "Yes", "Yes for batch", "Yes always")
+    // =========================================================================
+    private fun enqueueDuplicatePrompt(item: PendingDuplicateItem) {
+        pendingDuplicatePrompts.addLast(item)
+        showNextDuplicateDialogIfNeeded()
     }
 
-    private fun shouldSkipDuplicate(): Boolean {
-        if (allowDuplicatesThisSession) return false
+    private fun showNextDuplicateDialogIfNeeded() {
+        if (isDuplicateDialogShowing) return
+        val nextItem = pendingDuplicatePrompts.firstOrNull() ?: return
+
+        // If user just switched to "Yes for batch" or "Yes always", auto-approve all queued prompts
         val policy = prefs.getString("duplicate_policy", "NO") ?: "NO"
-        return policy == "NO"
-    }
+        if (policy == "ALWAYS" || allowDuplicatesForCurrentBatch) {
+            pendingDuplicatePrompts.removeFirst()
+            startApprovedDuplicateDownload(nextItem)
+            showNextDuplicateDialogIfNeeded()
+            return
+        }
 
-    private fun showDuplicatePolicyDialog() {
+        isDuplicateDialogShowing = true
+        val subFolder = if (nextItem.type == "video") "Videos" else "Pictures"
+        val remainingCount = pendingDuplicatePrompts.size - 1
+        val queueNote = if (remainingCount > 0) "\n($remainingCount more duplicate(s) waiting)" else ""
+
         val options = arrayOf(
-            "No (Keep skipping duplicates)",
-            "Yes, this one time (Current session only)",
-            "Yes, always (Save in Settings)"
+            "No — Do not download it again",
+            "Yes — Download this 1 file (one time)",
+            "Yes for batch — Download duplicates in this batch",
+            "Yes always — Always download duplicates"
         )
+
         AlertDialog.Builder(this)
-            .setTitle("Duplicate Files")
-            .setMessage("Do you want to redownload the duplicate files?")
-            .setItems(options) { _, which ->
+            .setTitle("Duplicate File Detected")
+            .setMessage(
+                "Already saved in memory:\n" +
+                    "• File: ${nextItem.existingRecord.fileName}\n" +
+                    "• Folder: XMedia/${nextItem.folder}/$subFolder\n" +
+                    "• Size: ${formatBytes(nextItem.existingRecord.fileSizeBytes)}$queueNote\n\n" +
+                    "Do you want to download this duplicate file?"
+            )
+            .setCancelable(false)
+            .setItems(options) { dialog, which ->
+                dialog.dismiss()
+                isDuplicateDialogShowing = false
+                pendingDuplicatePrompts.removeFirstOrNull()
+
                 when (which) {
                     0 -> {
-                        allowDuplicatesThisSession = false
-                        prefs.edit().putString("duplicate_policy", "NO").apply()
-                        duplicatePolicyGroup.check(R.id.btnDupNo)
-                        logEvent("DUPLICATES", "Duplicate policy set to NO (skip)")
-                        Toast.makeText(this, "Duplicates will be skipped", Toast.LENGTH_SHORT).show()
+                        // "No": Skip this file and do not download it again
+                        recordSkippedDuplicate(nextItem, "Skipped (User chose No)")
                     }
                     1 -> {
-                        allowDuplicatesThisSession = true
-                        sessionSeenKeys.clear()
-                        logEvent("DUPLICATES", "Duplicate policy set to YES THIS ONE TIME")
-                        Toast.makeText(this, "Redownloading duplicates for this session", Toast.LENGTH_SHORT).show()
+                        // "Yes": One file and one-time duplicate download
+                        startApprovedDuplicateDownload(nextItem)
                     }
                     2 -> {
-                        allowDuplicatesThisSession = false
-                        sessionSeenKeys.clear()
+                        // "Yes for batch": Download duplicates only in this batch
+                        allowDuplicatesForCurrentBatch = true
+                        logEvent("DUPLICATES", "User selected YES FOR BATCH")
+                        Toast.makeText(this, "Downloading duplicates for this batch only", Toast.LENGTH_SHORT).show()
+                        startApprovedDuplicateDownload(nextItem)
+                        while (pendingDuplicatePrompts.isNotEmpty()) {
+                            startApprovedDuplicateDownload(pendingDuplicatePrompts.removeFirst())
+                        }
+                    }
+                    3 -> {
+                        // "Yes always": Always download duplicates in memory
+                        allowDuplicatesForCurrentBatch = false
                         prefs.edit().putString("duplicate_policy", "ALWAYS").apply()
                         duplicatePolicyGroup.check(R.id.btnDupAlways)
-                        logEvent("DUPLICATES", "Duplicate policy set to YES ALWAYS")
+                        logEvent("DUPLICATES", "User selected YES ALWAYS")
+                        Toast.makeText(this, "Always redownloading duplicates saved in Settings", Toast.LENGTH_SHORT).show()
+                        startApprovedDuplicateDownload(nextItem)
+                        while (pendingDuplicatePrompts.isNotEmpty()) {
+                            startApprovedDuplicateDownload(pendingDuplicatePrompts.removeFirst())
+                        }
+                    }
+                }
+                showNextDuplicateDialogIfNeeded()
+            }
+            .show()
+    }
+
+    private fun showManualDuplicatePolicyDialog() {
+        val options = arrayOf(
+            "No — Skip duplicates (Default)",
+            "Yes — Allow next duplicate file once",
+            "Yes for batch — Allow duplicates in this batch",
+            "Yes always — Always redownload duplicates"
+        )
+
+        AlertDialog.Builder(this)
+            .setTitle("Duplicate File Policy")
+            .setItems(options) { dialog, which ->
+                dialog.dismiss()
+                when (which) {
+                    0 -> {
+                        allowDuplicatesForCurrentBatch = false
+                        allowNextSingleDuplicateOnce = false
+                        prefs.edit().putString("duplicate_policy", "NO").apply()
+                        duplicatePolicyGroup.check(R.id.btnDupNo)
+                        Toast.makeText(this, "Duplicates will be skipped / prompted", Toast.LENGTH_SHORT).show()
+                    }
+                    1 -> {
+                        allowNextSingleDuplicateOnce = true
+                        Toast.makeText(this, "Next duplicate file will download once", Toast.LENGTH_SHORT).show()
+                    }
+                    2 -> {
+                        allowDuplicatesForCurrentBatch = true
+                        Toast.makeText(this, "Duplicates enabled for this batch only", Toast.LENGTH_SHORT).show()
+                    }
+                    3 -> {
+                        allowDuplicatesForCurrentBatch = false
+                        prefs.edit().putString("duplicate_policy", "ALWAYS").apply()
+                        duplicatePolicyGroup.check(R.id.btnDupAlways)
                         Toast.makeText(this, "Always redownloading duplicates enabled", Toast.LENGTH_SHORT).show()
                     }
                 }
@@ -375,8 +557,47 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    private fun recordSkippedDuplicate(item: PendingDuplicateItem, reason: String) {
+        queueEntries.add(
+            0,
+            QueueEntry(
+                mediaKey = item.mediaKey,
+                url = item.mediaUrl,
+                fileName = item.existingRecord.fileName,
+                folder = item.folder,
+                type = item.type,
+                status = "SKIPPED",
+                detailMessage = reason,
+                timestamp = System.currentTimeMillis()
+            )
+        )
+        logEvent("DUPLICATE", "Skipped ${item.existingRecord.fileName}: $reason")
+        updateLiveStatusBanner()
+        if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
+    }
+
+    private fun startApprovedDuplicateDownload(item: PendingDuplicateItem) {
+        val nextCopyNumber = item.existingRecord.redownloadCount + 1
+        val copyFileName = buildDeterministicFileName(
+            folder = item.folder,
+            canonicalKey = item.mediaKey,
+            mediaUrl = item.mediaUrl,
+            type = item.type,
+            duplicateCopyNumber = nextCopyNumber
+        )
+        startVerifiedDownloadTask(
+            canonicalKey = item.mediaKey,
+            mediaUrl = item.mediaUrl,
+            folder = item.folder,
+            type = item.type,
+            fileName = copyFileName,
+            isApprovedDuplicate = true,
+            duplicateCopyNumber = nextCopyNumber
+        )
+    }
+
     // =========================================================================
-    // 3. DEVICE STORAGE CAPACITY CHECK & 10-SECOND AUTO-MONITOR
+    // 4. DEVICE STORAGE CAPACITY CHECK & 10-SECOND AUTO-MONITOR
     // =========================================================================
     private fun getAvailableDeviceBytes(): Long {
         return try {
@@ -447,7 +668,6 @@ class MainActivity : AppCompatActivity() {
                 logEvent("STORAGE_CHECK", "10s storage check: free=$freeLabel, low=$lowNow")
 
                 if (!lowNow) {
-                    // Storage space was freed! Prompt user to retry now or auto-retry if enabled
                     if (prefs.getBoolean("auto_retry_failed", true)) {
                         storageDialog?.dismiss()
                         Toast.makeText(
@@ -497,7 +717,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 4. UI BINDING, SCROLL SETTINGS & NAVIGATION
+    // 5. UI BINDING, SCROLL SETTINGS & NAVIGATION
     // =========================================================================
     private fun bindViews() {
         tabDownload = findViewById(R.id.tabDownload)
@@ -674,7 +894,6 @@ class MainActivity : AppCompatActivity() {
             textCol.addView(sub)
             outerRow.addView(textCol)
 
-            // Individual Retry button next to each failed file
             if (entry.status == "FAILED") {
                 val retryBtn = MaterialButton(this).apply {
                     text = "Retry"
@@ -709,18 +928,16 @@ class MainActivity : AppCompatActivity() {
             logEvent("SETTINGS", "Download pictures set to $checked")
         }
 
-        // Duplicate policy toggle in Settings
         val savedDupPolicy = prefs.getString("duplicate_policy", "NO") ?: "NO"
         duplicatePolicyGroup.check(if (savedDupPolicy == "ALWAYS") R.id.btnDupAlways else R.id.btnDupNo)
         duplicatePolicyGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
-            allowDuplicatesThisSession = false
+            allowDuplicatesForCurrentBatch = false
             val newPolicy = if (checkedId == R.id.btnDupAlways) "ALWAYS" else "NO"
             prefs.edit().putString("duplicate_policy", newPolicy).apply()
             logEvent("SETTINGS", "Duplicate policy updated to $newPolicy")
         }
 
-        // Sync Scroll Mode between Full Page Card and Settings
         val savedScrollMode = prefs.getString("scroll_mode", "SLOW") ?: "SLOW"
         scrollModeGroup.check(if (savedScrollMode == "END") R.id.btnScrollEnd else R.id.btnScrollSlow)
         settingsScrollModeGroup.check(if (savedScrollMode == "END") R.id.btnSettingsScrollEnd else R.id.btnSettingsScrollSlow)
@@ -736,14 +953,13 @@ class MainActivity : AppCompatActivity() {
 
         settingsScrollModeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
-            val mode = if (checkedId == R.id.btnSettingsScrollEnd) "END" else "SLOW"
+            val mode = if (checkedId == R.id.btnScrollEnd) "END" else "SLOW"
             prefs.edit().putString("scroll_mode", mode).apply()
             scrollModeGroup.check(if (mode == "END") R.id.btnScrollEnd else R.id.btnScrollSlow)
             applyLiveScrollConfigToWebView()
             logEvent("SCROLL", "Scroll mode set to $mode")
         }
 
-        // Sync Custom Delay between Full Page Card and Settings
         val savedDelay = prefs.getFloat("scroll_delay_sec", 2.5f)
         etCustomDelay.setText(savedDelay.toString())
         etSettingsCustomDelay.setText(savedDelay.toString())
@@ -788,7 +1004,8 @@ class MainActivity : AppCompatActivity() {
                 .setMessage("This clears the permanent memory of verified downloads so they can be downloaded again.")
                 .setPositiveButton("Reset") { _, _ ->
                     downloadedHistoryMap.clear()
-                    sessionSeenKeys.clear()
+                    batchDiscoveredKeys.clear()
+                    inFlightKeys.clear()
                     if (historyFile.exists()) historyFile.delete()
                     refreshStorageAndLogsUI()
                     logEvent("HISTORY", "Long-term download history reset by user")
@@ -833,7 +1050,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 5. DOWNLOAD CONTROLS, POST-DOWNLOAD VERIFICATION & RETRY ENGINE
+    // 6. DOWNLOAD EXECUTION, ROBUST VERIFICATION & RETRY ENGINE
     // =========================================================================
     private fun setupDownloadButtons() {
         findViewById<MaterialButton>(R.id.btnLoginX).setOnClickListener {
@@ -879,14 +1096,14 @@ class MainActivity : AppCompatActivity() {
                 targetUrl = "https://x.com/${targetUrl.removePrefix("@")}/media"
             }
 
-            // Commit any custom delay typed right before starting
             etCustomDelay.text?.toString()?.toFloatOrNull()?.let { d ->
                 if (d >= 0.3f) prefs.edit().putFloat("scroll_delay_sec", d).apply()
             }
 
             isFullPageMode = true
             isCapturingActive = true
-            sessionSeenKeys.clear()
+            allowDuplicatesForCurrentBatch = false
+            batchDiscoveredKeys.clear()
             activeFolder = extractFolderName(targetUrl)
 
             val modeLabel = if (prefs.getString("scroll_mode", "SLOW") == "END") "Jump-to-End" else "Slow Scroll"
@@ -899,14 +1116,15 @@ class MainActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btnStopFullPage).setOnClickListener {
             isFullPageMode = false
             isCapturingActive = false
-            allowDuplicatesThisSession = false
+            allowDuplicatesForCurrentBatch = false
+            allowNextSingleDuplicateOnce = false
             webView.evaluateJavascript("window.stopAutoScroll = true;", null)
             logEvent("FULL_PAGE", "Stopped full page capture for @$activeFolder")
             tvStatus.text = "Stopped full-page capture for @$activeFolder."
         }
 
         findViewById<MaterialButton>(R.id.btnDuplicatePrompt).setOnClickListener {
-            showDuplicatePolicyDialog()
+            showManualDuplicatePolicyDialog()
         }
     }
 
@@ -945,7 +1163,8 @@ class MainActivity : AppCompatActivity() {
     private fun processBatchLinks(links: List<String>) {
         isFullPageMode = false
         isCapturingActive = true
-        sessionSeenKeys.clear()
+        allowDuplicatesForCurrentBatch = false
+        batchDiscoveredKeys.clear()
 
         logEvent("BATCH", "Starting batch of ${links.size} links")
 
@@ -965,18 +1184,72 @@ class MainActivity : AppCompatActivity() {
                     delay(300)
                     waited += 300
                 }
-                delay(3000)
+                delay(2500)
             }
             isCapturingActive = false
-            allowDuplicatesThisSession = false
-            val saved = queueEntries.count { it.status == "SAVED" }
-            val failed = queueEntries.count { it.status == "FAILED" }
-            val skipped = queueEntries.count { it.status == "SKIPPED" }
-            tvStatus.text = "Batch finished! Verified: $saved | Failed: $failed | Skipped: $skipped"
+            allowDuplicatesForCurrentBatch = false
+            allowNextSingleDuplicateOnce = false
+            updateLiveStatusBanner()
         }
     }
 
+    private fun startVerifiedDownloadTask(
+        canonicalKey: String,
+        mediaUrl: String,
+        folder: String,
+        type: String,
+        fileName: String,
+        isApprovedDuplicate: Boolean,
+        duplicateCopyNumber: Int
+    ) {
+        val now = System.currentTimeMillis()
+
+        // Pre-check device storage capacity
+        if (isDeviceStorageCriticallyLow()) {
+            inFlightKeys.remove(canonicalKey)
+            val failedEntry = QueueEntry(
+                mediaKey = canonicalKey,
+                url = mediaUrl,
+                fileName = fileName,
+                folder = folder,
+                type = type,
+                status = "FAILED",
+                detailMessage = "Insufficient device storage",
+                isStorageError = true,
+                isApprovedDuplicate = isApprovedDuplicate,
+                timestamp = now
+            )
+            queueEntries.add(0, failedEntry)
+            handleStorageCapacityFailure(failedEntry)
+            updateLiveStatusBanner()
+            if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
+            return
+        }
+
+        inFlightKeys.add(canonicalKey)
+        val queueEntry = QueueEntry(
+            mediaKey = canonicalKey,
+            url = mediaUrl,
+            fileName = fileName,
+            folder = folder,
+            type = type,
+            status = "VERIFYING",
+            detailMessage = if (isApprovedDuplicate) "Downloading duplicate copy #$duplicateCopyNumber..." else "Downloading & verifying...",
+            isApprovedDuplicate = isApprovedDuplicate,
+            timestamp = now
+        )
+        queueEntries.add(0, queueEntry)
+
+        val downloadId = enqueueSortedDownload(mediaUrl, type, folder, fileName)
+        verifyDownloadInBackground(downloadId, queueEntry, duplicateCopyNumber)
+
+        logEvent("DOWNLOAD", "Enqueued $fileName -> XMedia/$folder/")
+        updateLiveStatusBanner()
+        if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
+    }
+
     private fun retrySingleEntry(entry: QueueEntry) {
+        inFlightKeys.add(entry.mediaKey)
         entry.status = "VERIFYING"
         entry.detailMessage = "Retrying download..."
         entry.isStorageError = false
@@ -984,7 +1257,7 @@ class MainActivity : AppCompatActivity() {
         if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
 
         val downloadId = enqueueSortedDownload(entry.url, entry.type, entry.folder, entry.fileName)
-        verifyDownloadInBackground(downloadId, entry)
+        verifyDownloadInBackground(downloadId, entry, duplicateCopyNumber = 0)
     }
 
     private fun retryAllFailedDownloads() {
@@ -998,22 +1271,26 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Monitors a newly enqueued DownloadManager item until completion, then verifies:
-     * 1. DownloadManager status == STATUS_SUCCESSFUL
-     * 2. File exists on disk and is readable via ContentResolver / FileDescriptor
-     * 3. File byte size > 0 and matches expected total byte size
-     * 4. File title/name matches expected fileName
+     * Progress-aware verification:
+     * - Resets stall counter whenever downloadedBytes increases (no false timeouts on big HD videos).
+     * - Verifies DownloadManager STATUS_SUCCESSFUL, physical file readability, minimum valid byte size,
+     *   expected total byte match (when provided by server), and filename match.
+     * - Cleans up broken/corrupted files via manager.remove(downloadId) if verification fails.
      */
-    private fun verifyDownloadInBackground(downloadId: Long, entry: QueueEntry) {
+    private fun verifyDownloadInBackground(
+        downloadId: Long,
+        entry: QueueEntry,
+        duplicateCopyNumber: Int
+    ) {
         lifecycleScope.launch(Dispatchers.IO) {
             val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
             val query = DownloadManager.Query().setFilterById(downloadId)
             var isDone = false
-            var attempts = 0
+            var stalledTicks = 0
+            var lastBytes = -1L
 
-            while (!isDone && attempts < 120) {
-                delay(800)
-                attempts++
+            while (!isDone && stalledTicks < 90) {
+                delay(700)
 
                 var cursor: Cursor? = null
                 try {
@@ -1033,31 +1310,58 @@ class MainActivity : AppCompatActivity() {
                         val localUriStr = if (uriIdx >= 0) cursor.getString(uriIdx) else null
                         val actualTitle = if (titleIdx >= 0) cursor.getString(titleIdx) else ""
 
+                        if (downloadedBytes > lastBytes) {
+                            lastBytes = downloadedBytes
+                            stalledTicks = 0
+                        } else {
+                            stalledTicks++
+                        }
+
                         if (status == DownloadManager.STATUS_SUCCESSFUL) {
                             isDone = true
-                            val verifiedSize = verifyFileOnDisk(localUriStr, totalBytes, downloadedBytes)
-                            val nameMatches = actualTitle.isNullOrBlank() || actualTitle == entry.fileName
+                            val verifiedSize = verifyCompletedFile(
+                                manager = manager,
+                                downloadId = downloadId,
+                                localUriStr = localUriStr,
+                                expectedTotalBytes = totalBytes,
+                                downloadedBytes = downloadedBytes,
+                                type = entry.type
+                            )
+                            val expectedBase = entry.fileName.substringBeforeLast(".")
+                            val nameMatches = actualTitle.isNullOrBlank() ||
+                                actualTitle == entry.fileName ||
+                                actualTitle.startsWith(expectedBase)
 
                             withContext(Dispatchers.Main) {
                                 if (verifiedSize > 0L && nameMatches) {
+                                    inFlightKeys.remove(entry.mediaKey)
                                     entry.status = "SAVED"
                                     entry.isStorageError = false
                                     entry.detailMessage = "Verified (${formatBytes(verifiedSize)})"
+
+                                    val prevRecord = downloadedHistoryMap[entry.mediaKey]
+                                    val updatedCopyCount = maxOf(
+                                        prevRecord?.redownloadCount ?: 0,
+                                        duplicateCopyNumber
+                                    )
                                     saveHistoryRecord(
                                         HistoryRecord(
                                             mediaKey = entry.mediaKey,
                                             url = entry.url,
-                                            folder = entry.folder,
+                                            folder = prevRecord?.folder ?: entry.folder,
                                             type = entry.type,
-                                            fileName = entry.fileName,
+                                            fileName = prevRecord?.fileName ?: entry.fileName,
                                             fileSizeBytes = verifiedSize,
-                                            timestamp = System.currentTimeMillis()
+                                            timestamp = System.currentTimeMillis(),
+                                            redownloadCount = updatedCopyCount
                                         )
                                     )
                                     logEvent("VERIFIED", "${entry.fileName} (${formatBytes(verifiedSize)})")
                                     updateLiveStatusBanner()
                                     if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
                                 } else {
+                                    // Remove corrupt/incomplete download before retrying
+                                    try { manager.remove(downloadId) } catch (_: Exception) {}
                                     onDownloadVerificationFailed(
                                         entry,
                                         "File integrity check failed (size=$verifiedSize, nameOk=$nameMatches)",
@@ -1067,6 +1371,7 @@ class MainActivity : AppCompatActivity() {
                             }
                         } else if (status == DownloadManager.STATUS_FAILED) {
                             isDone = true
+                            try { manager.remove(downloadId) } catch (_: Exception) {}
                             val storageFull = (reason == DownloadManager.ERROR_INSUFFICIENT_SPACE) ||
                                 isDeviceStorageCriticallyLow(maxOf(totalBytes, 50L * 1024 * 1024))
                             val failMsg = if (storageFull) {
@@ -1078,8 +1383,11 @@ class MainActivity : AppCompatActivity() {
                                 onDownloadVerificationFailed(entry, failMsg, storageFull)
                             }
                         }
+                    } else {
+                        stalledTicks++
                     }
                 } catch (e: Exception) {
+                    stalledTicks++
                     logEvent("VERIFY_ERR", "Verification query error: ${e.message}")
                 } finally {
                     cursor?.close()
@@ -1087,31 +1395,52 @@ class MainActivity : AppCompatActivity() {
             }
 
             if (!isDone) {
+                try { manager.remove(downloadId) } catch (_: Exception) {}
                 withContext(Dispatchers.Main) {
-                    onDownloadVerificationFailed(entry, "Verification timed out", isStorageFull = false)
+                    onDownloadVerificationFailed(entry, "Download stalled / timed out", isStorageFull = false)
                 }
             }
         }
     }
 
-    private fun verifyFileOnDisk(localUriStr: String?, expectedTotalBytes: Long, downloadedBytes: Long): Long {
-        if (downloadedBytes <= 0L) return -1L
+    private fun verifyCompletedFile(
+        manager: DownloadManager,
+        downloadId: Long,
+        localUriStr: String?,
+        expectedTotalBytes: Long,
+        downloadedBytes: Long,
+        type: String
+    ): Long {
+        val minValidBytes = if (type == "video") 4096L else 512L
+        if (downloadedBytes < minValidBytes) return -1L
         if (expectedTotalBytes > 0L && downloadedBytes != expectedTotalBytes) return -1L
-        if (localUriStr.isNullOrBlank()) return -1L
 
-        return try {
-            val uri = Uri.parse(localUriStr)
-            contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+        // Check via DownloadManager.openDownloadedFile first (works reliably across Android 7-15)
+        try {
+            manager.openDownloadedFile(downloadId)?.use { pfd ->
                 val actualStatSize = pfd.statSize
-                if (actualStatSize > 0L) {
-                    if (expectedTotalBytes > 0L && actualStatSize != expectedTotalBytes) -1L else actualStatSize
-                } else {
-                    downloadedBytes
+                if (actualStatSize >= minValidBytes) {
+                    if (expectedTotalBytes > 0L && actualStatSize != expectedTotalBytes) return -1L
+                    return actualStatSize
                 }
-            } ?: -1L
+            }
         } catch (_: Exception) {
-            -1L
         }
+
+        // Fallback check via ContentResolver localUri
+        if (!localUriStr.isNullOrBlank()) {
+            try {
+                contentResolver.openFileDescriptor(Uri.parse(localUriStr), "r")?.use { pfd ->
+                    val actualStatSize = pfd.statSize
+                    if (actualStatSize >= minValidBytes) {
+                        if (expectedTotalBytes > 0L && actualStatSize != expectedTotalBytes) return -1L
+                        return actualStatSize
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return -1L
     }
 
     private fun onDownloadVerificationFailed(entry: QueueEntry, reasonMsg: String, isStorageFull: Boolean) {
@@ -1121,6 +1450,7 @@ class MainActivity : AppCompatActivity() {
         logEvent("FAILED", "${entry.fileName}: $reasonMsg (attempt ${entry.retryCount + 1})")
 
         if (isStorageFull) {
+            inFlightKeys.remove(entry.mediaKey)
             handleStorageCapacityFailure(entry)
             updateLiveStatusBanner()
             if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
@@ -1136,9 +1466,10 @@ class MainActivity : AppCompatActivity() {
             lifecycleScope.launch {
                 delay(2000)
                 val newId = enqueueSortedDownload(entry.url, entry.type, entry.folder, entry.fileName)
-                verifyDownloadInBackground(newId, entry)
+                verifyDownloadInBackground(newId, entry, duplicateCopyNumber = 0)
             }
         } else {
+            inFlightKeys.remove(entry.mediaKey)
             updateLiveStatusBanner()
             if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
         }
@@ -1152,7 +1483,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 6. WEBVIEW & 4K / ORIGINAL MEDIA INTERCEPTOR
+    // 7. WEBVIEW & 4K / ORIGINAL MEDIA INTERCEPTOR
     // =========================================================================
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
@@ -1200,6 +1531,9 @@ class MainActivity : AppCompatActivity() {
                         window.stopAutoScroll = $shouldStop;
                         window.scrollMode = '$scrollMode';
                         window.scrollDelayMs = $scrollMs;
+                        if (!window.dispatchedMediaKeys) {
+                            window.dispatchedMediaKeys = new Set();
+                        }
 
                         function startOrRestartScrollTimer() {
                             if (window.scrollTimer) clearInterval(window.scrollTimer);
@@ -1230,12 +1564,12 @@ class MainActivity : AppCompatActivity() {
                             // 1. Full Original / 4K Quality Images (?format=<ext>&name=orig)
                             const imgRegex = /https:\/\/pbs\.twimg\.com\/media\/([A-Za-z0-9_-]+)(?:\.(jpg|png|webp)|\?format=(jpg|png|webp))/g;
                             let m;
-                            const seenIds = new Set();
                             while ((m = imgRegex.exec(text)) !== null) {
                                 const mediaId = m[1];
                                 const ext = m[2] || m[3] || 'jpg';
-                                if (!seenIds.has(mediaId)) {
-                                    seenIds.add(mediaId);
+                                const key = 'img:' + mediaId;
+                                if (!window.dispatchedMediaKeys.has(key)) {
+                                    window.dispatchedMediaKeys.add(key);
                                     const orig4kUrl = "https://pbs.twimg.com/media/" + mediaId + "?format=" + ext + "&name=orig";
                                     AndroidBridge.onMediaFound(orig4kUrl, "image");
                                 }
@@ -1251,11 +1585,15 @@ class MainActivity : AppCompatActivity() {
                                 const resMatch = clean.match(/\/(\d+)x(\d+)\//);
                                 const score = resMatch ? (parseInt(resMatch[1]) * parseInt(resMatch[2])) : 1;
                                 if (!bestById[key] || score > bestById[key].score) {
-                                    bestById[key] = { url: clean, score: score };
+                                    bestById[key] = { id: key, url: clean, score: score };
                                 }
                             });
                             Object.values(bestById).forEach(item => {
-                                AndroidBridge.onMediaFound(item.url, "video");
+                                const vKey = 'vid:' + item.id;
+                                if (!window.dispatchedMediaKeys.has(vKey)) {
+                                    window.dispatchedMediaKeys.add(vKey);
+                                    AndroidBridge.onMediaFound(item.url, "video");
+                                }
                             });
                         }
 
@@ -1300,78 +1638,79 @@ class MainActivity : AppCompatActivity() {
             if (type == "image" && !prefs.getBoolean("download_pictures", true)) return
 
             val canonicalKey = extractCanonicalMediaKey(mediaUrl, type)
-            if (sessionSeenKeys.contains(canonicalKey)) return
-            sessionSeenKeys.add(canonicalKey)
+
+            // Guard 1: Prevent duplicate processing within the same batch/scroll run
+            if (!batchDiscoveredKeys.add(canonicalKey)) return
+
+            // Guard 2: Never enqueue a file currently downloading/verifying
+            if (inFlightKeys.contains(canonicalKey)) return
+
+            val targetFolder = activeFolder
+            val deterministicName = buildDeterministicFileName(
+                folder = targetFolder,
+                canonicalKey = canonicalKey,
+                mediaUrl = mediaUrl,
+                type = type,
+                duplicateCopyNumber = 0
+            )
 
             runOnUiThread {
-                val existingRecord = downloadedHistoryMap[canonicalKey]
-                val now = System.currentTimeMillis()
+                if (inFlightKeys.contains(canonicalKey)) return@runOnUiThread
 
-                // Auto-detect previously downloaded media in long-term memory
-                if (existingRecord != null && shouldSkipDuplicate()) {
-                    queueEntries.add(
-                        0,
-                        QueueEntry(
+                // Guard 3: Check long-term DB AND physical storage on disk
+                var existingRecord = downloadedHistoryMap[canonicalKey]
+                if (existingRecord == null) {
+                    val existingDiskSize = findExistingFileSizeOnDisk(targetFolder, type, deterministicName)
+                    if (existingDiskSize > 0L) {
+                        existingRecord = HistoryRecord(
                             mediaKey = canonicalKey,
                             url = mediaUrl,
-                            fileName = existingRecord.fileName,
-                            folder = activeFolder,
+                            folder = targetFolder,
                             type = type,
-                            status = "SKIPPED",
-                            detailMessage = "Already downloaded previously",
-                            timestamp = now
+                            fileName = deterministicName,
+                            fileSizeBytes = existingDiskSize,
+                            timestamp = System.currentTimeMillis()
                         )
-                    )
-                    logEvent("DUPLICATE", "Ignored previously downloaded $type ($canonicalKey)")
-                    updateLiveStatusBanner()
-                    if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
-                    return@runOnUiThread
+                        saveHistoryRecord(existingRecord)
+                        logEvent("DISK_MATCH", "Found existing file on disk: $deterministicName (${formatBytes(existingDiskSize)})")
+                    }
                 }
 
-                // Pre-check device storage capacity before starting download
-                if (isDeviceStorageCriticallyLow()) {
-                    val failedEntry = QueueEntry(
+                if (existingRecord != null) {
+                    val policy = prefs.getString("duplicate_policy", "NO") ?: "NO"
+                    val pendingItem = PendingDuplicateItem(
                         mediaKey = canonicalKey,
-                        url = mediaUrl,
-                        fileName = "${activeFolder}_${now}.${if (type == "video") "mp4" else "jpg"}",
-                        folder = activeFolder,
+                        mediaUrl = mediaUrl,
+                        folder = targetFolder,
                         type = type,
-                        status = "FAILED",
-                        detailMessage = "Insufficient device storage",
-                        isStorageError = true,
-                        timestamp = now
+                        existingRecord = existingRecord
                     )
-                    queueEntries.add(0, failedEntry)
-                    handleStorageCapacityFailure(failedEntry)
-                    updateLiveStatusBanner()
-                    if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
+
+                    when {
+                        policy == "ALWAYS" || allowDuplicatesForCurrentBatch -> {
+                            startApprovedDuplicateDownload(pendingItem)
+                        }
+                        allowNextSingleDuplicateOnce -> {
+                            allowNextSingleDuplicateOnce = false
+                            startApprovedDuplicateDownload(pendingItem)
+                        }
+                        else -> {
+                            enqueueDuplicatePrompt(pendingItem)
+                        }
+                    }
                     return@runOnUiThread
                 }
 
-                val isVideo = type == "video"
-                val ext = if (isVideo) "mp4" else {
-                    Regex("format=(jpg|png|webp)").find(mediaUrl)?.groupValues?.get(1) ?: "jpg"
-                }
-                val fileName = "${activeFolder}_${now}_${downloadedHistoryMap.size + queueEntries.size + 1}.$ext"
-
-                val queueEntry = QueueEntry(
-                    mediaKey = canonicalKey,
-                    url = mediaUrl,
-                    fileName = fileName,
-                    folder = activeFolder,
+                // First-time unique download
+                startVerifiedDownloadTask(
+                    canonicalKey = canonicalKey,
+                    mediaUrl = mediaUrl,
+                    folder = targetFolder,
                     type = type,
-                    status = "VERIFYING",
-                    detailMessage = "Downloading & verifying...",
-                    timestamp = now
+                    fileName = deterministicName,
+                    isApprovedDuplicate = false,
+                    duplicateCopyNumber = 0
                 )
-                queueEntries.add(0, queueEntry)
-
-                val downloadId = enqueueSortedDownload(mediaUrl, type, activeFolder, fileName)
-                verifyDownloadInBackground(downloadId, queueEntry)
-
-                logEvent("DOWNLOAD", "Enqueued $fileName -> XMedia/$activeFolder/")
-                updateLiveStatusBanner()
-                if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
             }
         }
     }
