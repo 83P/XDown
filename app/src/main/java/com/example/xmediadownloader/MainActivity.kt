@@ -3,7 +3,6 @@ package com.example.xmediadownloader
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ClipboardManager
-import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -292,12 +291,6 @@ class MainActivity : AppCompatActivity() {
         return digest.take(8).joinToString("") { "%02x".format(it) }
     }
 
-    /**
-     * Generates a clean, deterministic filename tied directly to the X Media ID:
-     * - Images: <Username>_<MediaID>.<ext>  (e.g., nasa_Gabc123XYZ.jpg)
-     * - Videos: <Username>_vid_<VideoID>.mp4 (e.g., nasa_vid_186204918273645.mp4)
-     * - Approved duplicate redownloads append _dup<N> so they never collide on disk.
-     */
     private fun buildDeterministicFileName(
         folder: String,
         canonicalKey: String,
@@ -324,10 +317,6 @@ class MainActivity : AppCompatActivity() {
         return "${cleanFolder}_${idPart}${dupSuffix}.$ext"
     }
 
-    /**
-     * Cross-checks physical storage in Downloads/XMedia/<folder>/<Videos|Pictures>/
-     * to catch existing files even if the JSON database was reset or migrated.
-     */
     private fun findExistingFileSizeOnDisk(folder: String, type: String, expectedFileName: String): Long {
         val subFolder = if (type == "video") "Videos" else "Pictures"
         val minValidBytes = if (type == "video") 4096L else 512L
@@ -389,7 +378,6 @@ class MainActivity : AppCompatActivity() {
                     redownloadCount = obj.optInt("redownloadCount", 0)
                 )
             }
-            // Populate Queue view with recent verified items (no re-checking old downloads)
             downloadedHistoryMap.values.toList().takeLast(50).reversed().forEach { rec ->
                 queueEntries.add(
                     QueueEntry(
@@ -433,18 +421,37 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 3. 4-OPTION DUPLICATE FILE POP-UP ("No", "Yes", "Yes for batch", "Yes always")
+    // 3. 4-OPTION DUPLICATE FILE POP-UP (CUSTOM VIEW WITH VISIBLE BUTTONS)
     // =========================================================================
     private fun enqueueDuplicatePrompt(item: PendingDuplicateItem) {
         pendingDuplicatePrompts.addLast(item)
         showNextDuplicateDialogIfNeeded()
     }
 
+    private fun buildOptionButton(label: String, isPrimary: Boolean = false, onClick: () -> Unit): MaterialButton {
+        val btn = if (isPrimary) {
+            MaterialButton(this)
+        } else {
+            MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)
+        }
+        return btn.apply {
+            text = label
+            textSize = 13f
+            isAllCaps = false
+            val lp = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.setMargins(0, 8, 0, 0)
+            layoutParams = lp
+            setOnClickListener { onClick() }
+        }
+    }
+
     private fun showNextDuplicateDialogIfNeeded() {
         if (isDuplicateDialogShowing) return
         val nextItem = pendingDuplicatePrompts.firstOrNull() ?: return
 
-        // If user just switched to "Yes for batch" or "Yes always", auto-approve all queued prompts
         val policy = prefs.getString("duplicate_policy", "NO") ?: "NO"
         if (policy == "ALWAYS" || allowDuplicatesForCurrentBatch) {
             pendingDuplicatePrompts.removeFirst()
@@ -458,103 +465,132 @@ class MainActivity : AppCompatActivity() {
         val remainingCount = pendingDuplicatePrompts.size - 1
         val queueNote = if (remainingCount > 0) "\n($remainingCount more duplicate(s) waiting)" else ""
 
-        val options = arrayOf(
-            "No — Do not download it again",
-            "Yes — Download this 1 file (one time)",
-            "Yes for batch — Download duplicates in this batch",
-            "Yes always — Always download duplicates"
-        )
+        val pad = (18 * resources.displayMetrics.density).toInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, pad)
+        }
 
-        AlertDialog.Builder(this)
-            .setTitle("Duplicate File Detected")
-            .setMessage(
-                "Already saved in memory:\n" +
-                    "• File: ${nextItem.existingRecord.fileName}\n" +
-                    "• Folder: XMedia/${nextItem.folder}/$subFolder\n" +
-                    "• Size: ${formatBytes(nextItem.existingRecord.fileSizeBytes)}$queueNote\n\n" +
-                    "Do you want to download this duplicate file?"
-            )
-            .setCancelable(false)
-            .setItems(options) { dialog, which ->
-                dialog.dismiss()
-                isDuplicateDialogShowing = false
-                pendingDuplicatePrompts.removeFirstOrNull()
+        val infoText = TextView(this).apply {
+            text = "Already saved in memory:\n" +
+                "• File: ${nextItem.existingRecord.fileName}\n" +
+                "• Folder: XMedia/${nextItem.folder}/$subFolder\n" +
+                "• Size: ${formatBytes(nextItem.existingRecord.fileSizeBytes)}$queueNote\n\n" +
+                "Do you want to download this duplicate file?"
+            textSize = 14f
+            setPadding(0, 0, 0, 12)
+        }
+        container.addView(infoText)
 
-                when (which) {
-                    0 -> {
-                        // "No": Skip this file and do not download it again
-                        recordSkippedDuplicate(nextItem, "Skipped (User chose No)")
-                    }
-                    1 -> {
-                        // "Yes": One file and one-time duplicate download
-                        startApprovedDuplicateDownload(nextItem)
-                    }
-                    2 -> {
-                        // "Yes for batch": Download duplicates only in this batch
-                        allowDuplicatesForCurrentBatch = true
-                        logEvent("DUPLICATES", "User selected YES FOR BATCH")
-                        Toast.makeText(this, "Downloading duplicates for this batch only", Toast.LENGTH_SHORT).show()
-                        startApprovedDuplicateDownload(nextItem)
-                        while (pendingDuplicatePrompts.isNotEmpty()) {
-                            startApprovedDuplicateDownload(pendingDuplicatePrompts.removeFirst())
-                        }
-                    }
-                    3 -> {
-                        // "Yes always": Always download duplicates in memory
-                        allowDuplicatesForCurrentBatch = false
-                        prefs.edit().putString("duplicate_policy", "ALWAYS").apply()
-                        duplicatePolicyGroup.check(R.id.btnDupAlways)
-                        logEvent("DUPLICATES", "User selected YES ALWAYS")
-                        Toast.makeText(this, "Always redownloading duplicates saved in Settings", Toast.LENGTH_SHORT).show()
-                        startApprovedDuplicateDownload(nextItem)
-                        while (pendingDuplicatePrompts.isNotEmpty()) {
-                            startApprovedDuplicateDownload(pendingDuplicatePrompts.removeFirst())
-                        }
+        var dialogRef: AlertDialog? = null
+
+        fun handleSelection(choice: Int) {
+            dialogRef?.dismiss()
+            isDuplicateDialogShowing = false
+            pendingDuplicatePrompts.removeFirstOrNull()
+
+            when (choice) {
+                0 -> {
+                    recordSkippedDuplicate(nextItem, "Skipped (User chose No)")
+                }
+                1 -> {
+                    startApprovedDuplicateDownload(nextItem)
+                }
+                2 -> {
+                    allowDuplicatesForCurrentBatch = true
+                    logEvent("DUPLICATES", "User selected YES FOR BATCH")
+                    Toast.makeText(this, "Downloading duplicates for this batch only", Toast.LENGTH_SHORT).show()
+                    startApprovedDuplicateDownload(nextItem)
+                    while (pendingDuplicatePrompts.isNotEmpty()) {
+                        startApprovedDuplicateDownload(pendingDuplicatePrompts.removeFirst())
                     }
                 }
-                showNextDuplicateDialogIfNeeded()
+                3 -> {
+                    allowDuplicatesForCurrentBatch = false
+                    prefs.edit().putString("duplicate_policy", "ALWAYS").apply()
+                    duplicatePolicyGroup.check(R.id.btnDupAlways)
+                    logEvent("DUPLICATES", "User selected YES ALWAYS")
+                    Toast.makeText(this, "Always redownloading duplicates saved in Settings", Toast.LENGTH_SHORT).show()
+                    startApprovedDuplicateDownload(nextItem)
+                    while (pendingDuplicatePrompts.isNotEmpty()) {
+                        startApprovedDuplicateDownload(pendingDuplicatePrompts.removeFirst())
+                    }
+                }
             }
-            .show()
+            showNextDuplicateDialogIfNeeded()
+        }
+
+        container.addView(buildOptionButton("No — Do not download it again", isPrimary = false) { handleSelection(0) })
+        container.addView(buildOptionButton("Yes — Download this 1 file (one time)", isPrimary = true) { handleSelection(1) })
+        container.addView(buildOptionButton("Yes for batch — Download duplicates in this batch", isPrimary = false) { handleSelection(2) })
+        container.addView(buildOptionButton("Yes always — Always download duplicates", isPrimary = false) { handleSelection(3) })
+
+        val scrollWrapper = ScrollView(this).apply {
+            addView(container)
+        }
+
+        dialogRef = AlertDialog.Builder(this)
+            .setTitle("Duplicate File Detected")
+            .setView(scrollWrapper)
+            .setCancelable(false)
+            .create()
+        dialogRef?.show()
     }
 
     private fun showManualDuplicatePolicyDialog() {
-        val options = arrayOf(
-            "No — Skip duplicates (Default)",
-            "Yes — Allow next duplicate file once",
-            "Yes for batch — Allow duplicates in this batch",
-            "Yes always — Always redownload duplicates"
-        )
+        val pad = (18 * resources.displayMetrics.density).toInt()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad / 2, pad, pad)
+        }
 
-        AlertDialog.Builder(this)
-            .setTitle("Duplicate File Policy")
-            .setItems(options) { dialog, which ->
-                dialog.dismiss()
-                when (which) {
-                    0 -> {
-                        allowDuplicatesForCurrentBatch = false
-                        allowNextSingleDuplicateOnce = false
-                        prefs.edit().putString("duplicate_policy", "NO").apply()
-                        duplicatePolicyGroup.check(R.id.btnDupNo)
-                        Toast.makeText(this, "Duplicates will be skipped / prompted", Toast.LENGTH_SHORT).show()
-                    }
-                    1 -> {
-                        allowNextSingleDuplicateOnce = true
-                        Toast.makeText(this, "Next duplicate file will download once", Toast.LENGTH_SHORT).show()
-                    }
-                    2 -> {
-                        allowDuplicatesForCurrentBatch = true
-                        Toast.makeText(this, "Duplicates enabled for this batch only", Toast.LENGTH_SHORT).show()
-                    }
-                    3 -> {
-                        allowDuplicatesForCurrentBatch = false
-                        prefs.edit().putString("duplicate_policy", "ALWAYS").apply()
-                        duplicatePolicyGroup.check(R.id.btnDupAlways)
-                        Toast.makeText(this, "Always redownloading duplicates enabled", Toast.LENGTH_SHORT).show()
-                    }
+        val infoText = TextView(this).apply {
+            text = "Choose how duplicate files should be handled:"
+            textSize = 14f
+            setPadding(0, 0, 0, 12)
+        }
+        container.addView(infoText)
+
+        var dialogRef: AlertDialog? = null
+
+        fun handlePolicy(choice: Int) {
+            dialogRef?.dismiss()
+            when (choice) {
+                0 -> {
+                    allowDuplicatesForCurrentBatch = false
+                    allowNextSingleDuplicateOnce = false
+                    prefs.edit().putString("duplicate_policy", "NO").apply()
+                    duplicatePolicyGroup.check(R.id.btnDupNo)
+                    Toast.makeText(this, "Duplicates will be skipped / prompted", Toast.LENGTH_SHORT).show()
+                }
+                1 -> {
+                    allowNextSingleDuplicateOnce = true
+                    Toast.makeText(this, "Next duplicate file will download once", Toast.LENGTH_SHORT).show()
+                }
+                2 -> {
+                    allowDuplicatesForCurrentBatch = true
+                    Toast.makeText(this, "Duplicates enabled for this batch only", Toast.LENGTH_SHORT).show()
+                }
+                3 -> {
+                    allowDuplicatesForCurrentBatch = false
+                    prefs.edit().putString("duplicate_policy", "ALWAYS").apply()
+                    duplicatePolicyGroup.check(R.id.btnDupAlways)
+                    Toast.makeText(this, "Always redownloading duplicates enabled", Toast.LENGTH_SHORT).show()
                 }
             }
+        }
+
+        container.addView(buildOptionButton("No — Skip / ask on duplicates (Default)") { handlePolicy(0) })
+        container.addView(buildOptionButton("Yes — Allow next duplicate file once", isPrimary = true) { handlePolicy(1) })
+        container.addView(buildOptionButton("Yes for batch — Allow duplicates in this batch") { handlePolicy(2) })
+        container.addView(buildOptionButton("Yes always — Always redownload duplicates") { handlePolicy(3) })
+
+        dialogRef = AlertDialog.Builder(this)
+            .setTitle("Duplicate File Policy")
+            .setView(container)
             .setNegativeButton("Cancel", null)
-            .show()
+            .create()
+        dialogRef?.show()
     }
 
     private fun recordSkippedDuplicate(item: PendingDuplicateItem, reason: String) {
@@ -1204,7 +1240,6 @@ class MainActivity : AppCompatActivity() {
     ) {
         val now = System.currentTimeMillis()
 
-        // Pre-check device storage capacity
         if (isDeviceStorageCriticallyLow()) {
             inFlightKeys.remove(canonicalKey)
             val failedEntry = QueueEntry(
@@ -1270,13 +1305,6 @@ class MainActivity : AppCompatActivity() {
         failedItems.forEach { retrySingleEntry(it) }
     }
 
-    /**
-     * Progress-aware verification:
-     * - Resets stall counter whenever downloadedBytes increases (no false timeouts on big HD videos).
-     * - Verifies DownloadManager STATUS_SUCCESSFUL, physical file readability, minimum valid byte size,
-     *   expected total byte match (when provided by server), and filename match.
-     * - Cleans up broken/corrupted files via manager.remove(downloadId) if verification fails.
-     */
     private fun verifyDownloadInBackground(
         downloadId: Long,
         entry: QueueEntry,
@@ -1360,7 +1388,6 @@ class MainActivity : AppCompatActivity() {
                                     updateLiveStatusBanner()
                                     if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
                                 } else {
-                                    // Remove corrupt/incomplete download before retrying
                                     try { manager.remove(downloadId) } catch (_: Exception) {}
                                     onDownloadVerificationFailed(
                                         entry,
@@ -1415,7 +1442,6 @@ class MainActivity : AppCompatActivity() {
         if (downloadedBytes < minValidBytes) return -1L
         if (expectedTotalBytes > 0L && downloadedBytes != expectedTotalBytes) return -1L
 
-        // Check via DownloadManager.openDownloadedFile first (works reliably across Android 7-15)
         try {
             manager.openDownloadedFile(downloadId)?.use { pfd ->
                 val actualStatSize = pfd.statSize
@@ -1427,7 +1453,6 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
         }
 
-        // Fallback check via ContentResolver localUri
         if (!localUriStr.isNullOrBlank()) {
             try {
                 contentResolver.openFileDescriptor(Uri.parse(localUriStr), "r")?.use { pfd ->
@@ -1561,7 +1586,6 @@ class MainActivity : AppCompatActivity() {
                         function extractFromPayload(text) {
                             if (!text || typeof text !== 'string') return;
 
-                            // 1. Full Original / 4K Quality Images (?format=<ext>&name=orig)
                             const imgRegex = /https:\/\/pbs\.twimg\.com\/media\/([A-Za-z0-9_-]+)(?:\.(jpg|png|webp)|\?format=(jpg|png|webp))/g;
                             let m;
                             while ((m = imgRegex.exec(text)) !== null) {
@@ -1575,7 +1599,6 @@ class MainActivity : AppCompatActivity() {
                                 }
                             }
 
-                            // 2. Highest-bitrate MP4 per video ID
                             const vidMatches = text.match(/https:\/\/video\.twimg\.com\/[^"\\\s]+\.mp4[^"\\\s]*/g) || [];
                             const bestById = {};
                             vidMatches.forEach(raw => {
@@ -1639,10 +1662,7 @@ class MainActivity : AppCompatActivity() {
 
             val canonicalKey = extractCanonicalMediaKey(mediaUrl, type)
 
-            // Guard 1: Prevent duplicate processing within the same batch/scroll run
             if (!batchDiscoveredKeys.add(canonicalKey)) return
-
-            // Guard 2: Never enqueue a file currently downloading/verifying
             if (inFlightKeys.contains(canonicalKey)) return
 
             val targetFolder = activeFolder
@@ -1657,7 +1677,6 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 if (inFlightKeys.contains(canonicalKey)) return@runOnUiThread
 
-                // Guard 3: Check long-term DB AND physical storage on disk
                 var existingRecord = downloadedHistoryMap[canonicalKey]
                 if (existingRecord == null) {
                     val existingDiskSize = findExistingFileSizeOnDisk(targetFolder, type, deterministicName)
@@ -1701,7 +1720,6 @@ class MainActivity : AppCompatActivity() {
                     return@runOnUiThread
                 }
 
-                // First-time unique download
                 startVerifiedDownloadTask(
                     canonicalKey = canonicalKey,
                     mediaUrl = mediaUrl,
