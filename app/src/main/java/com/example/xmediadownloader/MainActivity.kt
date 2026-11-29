@@ -98,8 +98,9 @@ class MainActivity : AppCompatActivity() {
     private var currentPageFinished = false
     private var isSyncingDelayInputs = false
 
-    // Duplicate Handling State
+    // Duplicate Handling State (batch flags reset automatically on each new operation/start)
     private var allowDuplicatesForCurrentBatch = false
+    private var skipDuplicatesForCurrentBatch = false
     private var allowNextSingleDuplicateOnce = false
     private val pendingDuplicatePrompts = ArrayDeque<PendingDuplicateItem>()
     private var isDuplicateDialogShowing = false
@@ -421,7 +422,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 3. 4-OPTION DUPLICATE FILE POP-UP (CUSTOM VIEW WITH VISIBLE BUTTONS)
+    // 3. 5-OPTION DUPLICATE FILE POP-UP (INCLUDING "NO FOR BATCH / DON'T ASK AGAIN")
     // =========================================================================
     private fun enqueueDuplicatePrompt(item: PendingDuplicateItem) {
         pendingDuplicatePrompts.addLast(item)
@@ -459,6 +460,12 @@ class MainActivity : AppCompatActivity() {
             showNextDuplicateDialogIfNeeded()
             return
         }
+        if (skipDuplicatesForCurrentBatch) {
+            pendingDuplicatePrompts.removeFirst()
+            recordSkippedDuplicate(nextItem, "Skipped (Don't ask again for this batch/page)")
+            showNextDuplicateDialogIfNeeded()
+            return
+        }
 
         isDuplicateDialogShowing = true
         val subFolder = if (nextItem.type == "video") "Videos" else "Pictures"
@@ -491,22 +498,42 @@ class MainActivity : AppCompatActivity() {
 
             when (choice) {
                 0 -> {
+                    // "No": Skip just this 1 file
                     recordSkippedDuplicate(nextItem, "Skipped (User chose No)")
                 }
                 1 -> {
-                    startApprovedDuplicateDownload(nextItem)
+                    // "No for batch": Skip & don't ask again for this current page/link/user operation
+                    skipDuplicatesForCurrentBatch = true
+                    allowDuplicatesForCurrentBatch = false
+                    logEvent("DUPLICATES", "User selected NO FOR BATCH (Don't ask again for current operation)")
+                    Toast.makeText(this, "Skipping duplicates for this page/batch without asking", Toast.LENGTH_SHORT).show()
+                    recordSkippedDuplicate(nextItem, "Skipped (Don't ask again for this batch/page)")
+                    while (pendingDuplicatePrompts.isNotEmpty()) {
+                        recordSkippedDuplicate(
+                            pendingDuplicatePrompts.removeFirst(),
+                            "Skipped (Don't ask again for this batch/page)"
+                        )
+                    }
                 }
                 2 -> {
+                    // "Yes": One file and one-time duplicate download
+                    startApprovedDuplicateDownload(nextItem)
+                }
+                3 -> {
+                    // "Yes for batch": Download duplicates only in this batch/page
                     allowDuplicatesForCurrentBatch = true
+                    skipDuplicatesForCurrentBatch = false
                     logEvent("DUPLICATES", "User selected YES FOR BATCH")
-                    Toast.makeText(this, "Downloading duplicates for this batch only", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Downloading duplicates for this page/batch only", Toast.LENGTH_SHORT).show()
                     startApprovedDuplicateDownload(nextItem)
                     while (pendingDuplicatePrompts.isNotEmpty()) {
                         startApprovedDuplicateDownload(pendingDuplicatePrompts.removeFirst())
                     }
                 }
-                3 -> {
+                4 -> {
+                    // "Yes always": Always download duplicates in memory
                     allowDuplicatesForCurrentBatch = false
+                    skipDuplicatesForCurrentBatch = false
                     prefs.edit().putString("duplicate_policy", "ALWAYS").apply()
                     duplicatePolicyGroup.check(R.id.btnDupAlways)
                     logEvent("DUPLICATES", "User selected YES ALWAYS")
@@ -520,10 +547,11 @@ class MainActivity : AppCompatActivity() {
             showNextDuplicateDialogIfNeeded()
         }
 
-        container.addView(buildOptionButton("No — Do not download it again", isPrimary = false) { handleSelection(0) })
-        container.addView(buildOptionButton("Yes — Download this 1 file (one time)", isPrimary = true) { handleSelection(1) })
-        container.addView(buildOptionButton("Yes for batch — Download duplicates in this batch", isPrimary = false) { handleSelection(2) })
-        container.addView(buildOptionButton("Yes always — Always download duplicates", isPrimary = false) { handleSelection(3) })
+        container.addView(buildOptionButton("No — Do not download this 1 file", isPrimary = false) { handleSelection(0) })
+        container.addView(buildOptionButton("No for batch — Skip & don't ask again for this page/batch", isPrimary = false) { handleSelection(1) })
+        container.addView(buildOptionButton("Yes — Download this 1 file (one time)", isPrimary = true) { handleSelection(2) })
+        container.addView(buildOptionButton("Yes for batch — Download duplicates in this page/batch", isPrimary = false) { handleSelection(3) })
+        container.addView(buildOptionButton("Yes always — Always download duplicates", isPrimary = false) { handleSelection(4) })
 
         val scrollWrapper = ScrollView(this).apply {
             addView(container)
@@ -558,21 +586,31 @@ class MainActivity : AppCompatActivity() {
             when (choice) {
                 0 -> {
                     allowDuplicatesForCurrentBatch = false
+                    skipDuplicatesForCurrentBatch = false
                     allowNextSingleDuplicateOnce = false
                     prefs.edit().putString("duplicate_policy", "NO").apply()
                     duplicatePolicyGroup.check(R.id.btnDupNo)
-                    Toast.makeText(this, "Duplicates will be skipped / prompted", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this, "Ask on each duplicate (Default)", Toast.LENGTH_SHORT).show()
                 }
                 1 -> {
-                    allowNextSingleDuplicateOnce = true
-                    Toast.makeText(this, "Next duplicate file will download once", Toast.LENGTH_SHORT).show()
+                    skipDuplicatesForCurrentBatch = true
+                    allowDuplicatesForCurrentBatch = false
+                    allowNextSingleDuplicateOnce = false
+                    Toast.makeText(this, "Skipping duplicates without asking for this page/batch", Toast.LENGTH_SHORT).show()
                 }
                 2 -> {
-                    allowDuplicatesForCurrentBatch = true
-                    Toast.makeText(this, "Duplicates enabled for this batch only", Toast.LENGTH_SHORT).show()
+                    allowNextSingleDuplicateOnce = true
+                    skipDuplicatesForCurrentBatch = false
+                    Toast.makeText(this, "Next duplicate file will download once", Toast.LENGTH_SHORT).show()
                 }
                 3 -> {
+                    allowDuplicatesForCurrentBatch = true
+                    skipDuplicatesForCurrentBatch = false
+                    Toast.makeText(this, "Duplicates enabled for this page/batch only", Toast.LENGTH_SHORT).show()
+                }
+                4 -> {
                     allowDuplicatesForCurrentBatch = false
+                    skipDuplicatesForCurrentBatch = false
                     prefs.edit().putString("duplicate_policy", "ALWAYS").apply()
                     duplicatePolicyGroup.check(R.id.btnDupAlways)
                     Toast.makeText(this, "Always redownloading duplicates enabled", Toast.LENGTH_SHORT).show()
@@ -580,14 +618,19 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        container.addView(buildOptionButton("No — Skip / ask on duplicates (Default)") { handlePolicy(0) })
-        container.addView(buildOptionButton("Yes — Allow next duplicate file once", isPrimary = true) { handlePolicy(1) })
-        container.addView(buildOptionButton("Yes for batch — Allow duplicates in this batch") { handlePolicy(2) })
-        container.addView(buildOptionButton("Yes always — Always redownload duplicates") { handlePolicy(3) })
+        container.addView(buildOptionButton("No — Ask on each duplicate (Default)") { handlePolicy(0) })
+        container.addView(buildOptionButton("No for batch — Skip & don't ask again for this page/batch") { handlePolicy(1) })
+        container.addView(buildOptionButton("Yes — Allow next duplicate file once", isPrimary = true) { handlePolicy(2) })
+        container.addView(buildOptionButton("Yes for batch — Allow duplicates in this page/batch") { handlePolicy(3) })
+        container.addView(buildOptionButton("Yes always — Always redownload duplicates") { handlePolicy(4) })
+
+        val scrollWrapper = ScrollView(this).apply {
+            addView(container)
+        }
 
         dialogRef = AlertDialog.Builder(this)
             .setTitle("Duplicate File Policy")
-            .setView(container)
+            .setView(scrollWrapper)
             .setNegativeButton("Cancel", null)
             .create()
         dialogRef?.show()
@@ -969,6 +1012,7 @@ class MainActivity : AppCompatActivity() {
         duplicatePolicyGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             allowDuplicatesForCurrentBatch = false
+            skipDuplicatesForCurrentBatch = false
             val newPolicy = if (checkedId == R.id.btnDupAlways) "ALWAYS" else "NO"
             prefs.edit().putString("duplicate_policy", newPolicy).apply()
             logEvent("SETTINGS", "Duplicate policy updated to $newPolicy")
@@ -1139,6 +1183,8 @@ class MainActivity : AppCompatActivity() {
             isFullPageMode = true
             isCapturingActive = true
             allowDuplicatesForCurrentBatch = false
+            skipDuplicatesForCurrentBatch = false
+            allowNextSingleDuplicateOnce = false
             batchDiscoveredKeys.clear()
             activeFolder = extractFolderName(targetUrl)
 
@@ -1153,6 +1199,7 @@ class MainActivity : AppCompatActivity() {
             isFullPageMode = false
             isCapturingActive = false
             allowDuplicatesForCurrentBatch = false
+            skipDuplicatesForCurrentBatch = false
             allowNextSingleDuplicateOnce = false
             webView.evaluateJavascript("window.stopAutoScroll = true;", null)
             logEvent("FULL_PAGE", "Stopped full page capture for @$activeFolder")
@@ -1200,6 +1247,8 @@ class MainActivity : AppCompatActivity() {
         isFullPageMode = false
         isCapturingActive = true
         allowDuplicatesForCurrentBatch = false
+        skipDuplicatesForCurrentBatch = false
+        allowNextSingleDuplicateOnce = false
         batchDiscoveredKeys.clear()
 
         logEvent("BATCH", "Starting batch of ${links.size} links")
@@ -1224,6 +1273,7 @@ class MainActivity : AppCompatActivity() {
             }
             isCapturingActive = false
             allowDuplicatesForCurrentBatch = false
+            skipDuplicatesForCurrentBatch = false
             allowNextSingleDuplicateOnce = false
             updateLiveStatusBanner()
         }
@@ -1708,6 +1758,9 @@ class MainActivity : AppCompatActivity() {
                     when {
                         policy == "ALWAYS" || allowDuplicatesForCurrentBatch -> {
                             startApprovedDuplicateDownload(pendingItem)
+                        }
+                        skipDuplicatesForCurrentBatch -> {
+                            recordSkippedDuplicate(pendingItem, "Skipped (Don't ask again for this batch/page)")
                         }
                         allowNextSingleDuplicateOnce -> {
                             allowNextSingleDuplicateOnce = false
