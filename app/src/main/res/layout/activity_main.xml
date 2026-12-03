@@ -6,43 +6,48 @@
     android:orientation="vertical"
     android:background="?android:attr/colorBackground">
 
-    <!-- Main Content Container -->
+    <!-- Top App Header -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical"
+        android:paddingHorizontal="14dp"
+        android:paddingTop="10dp"
+        android:paddingBottom="6dp">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="X Media Downloader"
+            android:textSize="18sp"
+            android:textStyle="bold" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnLoginX"
+            style="@style/Widget.Material3.Button.OutlinedButton"
+            android:layout_width="wrap_content"
+            android:layout_height="38dp"
+            android:text="Sign In to X"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <!-- Main Tab Container -->
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1">
 
-        <!-- TAB 1: DOWNLOADER & X BROWSER -->
+        <!-- =============================================================== -->
+        <!-- TAB 1: DOWNLOAD (LINKS + FULL PAGE + BROWSE CURRENT PAGE)       -->
+        <!-- =============================================================== -->
         <LinearLayout
             android:id="@+id/tabDownload"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:orientation="vertical"
-            android:padding="12dp">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical"
-                android:layout_marginBottom="8dp">
-
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="X Media Downloader"
-                    android:textSize="19sp"
-                    android:textStyle="bold" />
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnLoginX"
-                    style="@style/Widget.Material3.Button.TonalButton"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Sign In to X"
-                    android:textSize="12sp" />
-            </LinearLayout>
+            android:paddingHorizontal="12dp">
 
             <com.google.android.material.button.MaterialButtonToggleGroup
                 android:id="@+id/modeToggleGroup"
@@ -54,27 +59,38 @@
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnTabLinks"
-                    style="?attr/materialButtonOutlinedStyle"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
+                    android:layout_height="38dp"
                     android:layout_weight="1"
-                    android:text="Single / Multi Links" />
+                    android:text="Links"
+                    android:textSize="12sp" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnTabFullPage"
-                    style="?attr/materialButtonOutlinedStyle"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
+                    android:layout_height="38dp"
                     android:layout_weight="1"
-                    android:text="Full Page Download" />
+                    android:text="Full Page"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnTabBrowse"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:text="Current Page"
+                    android:textSize="12sp" />
             </com.google.android.material.button.MaterialButtonToggleGroup>
 
-            <!-- Single / Multi Links Card -->
+            <!-- Mode 1: Multi-Link Batch Panel -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/panelLinks"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginTop="6dp"
                 app:cardCornerRadius="12dp"
                 app:cardElevation="2dp">
 
@@ -85,6 +101,7 @@
                     android:padding="10dp">
 
                     <com.google.android.material.textfield.TextInputLayout
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:hint="Paste 1 or more X links (even without spaces)">
@@ -92,50 +109,57 @@
                         <com.google.android.material.textfield.TextInputEditText
                             android:id="@+id/etMultiLinks"
                             android:layout_width="match_parent"
-                            android:layout_height="80dp"
+                            android:layout_height="wrap_content"
                             android:gravity="top|start"
-                            android:inputType="textMultiLine"
+                            android:inputType="textMultiLine|textUri"
+                            android:maxLines="4"
+                            android:minLines="2"
                             android:textSize="12sp" />
                     </com.google.android.material.textfield.TextInputLayout>
 
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:layout_marginTop="6dp">
+                        android:layout_marginTop="6dp"
+                        android:orientation="horizontal">
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/btnPasteLinks"
-                            style="?attr/materialButtonOutlinedStyle"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
                             android:layout_marginEnd="6dp"
-                            android:text="Paste" />
+                            android:layout_weight="1"
+                            android:text="Paste"
+                            android:textSize="12sp" />
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/btnClearLinks"
-                            style="?attr/materialButtonOutlinedStyle"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
                             android:layout_marginEnd="6dp"
-                            android:text="Clear" />
+                            android:layout_weight="1"
+                            android:text="Clear"
+                            android:textSize="12sp" />
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/btnDownloadLinks"
                             android:layout_width="0dp"
-                            android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:text="Download All" />
+                            android:layout_height="38dp"
+                            android:layout_weight="1.4"
+                            android:text="Download All"
+                            android:textSize="12sp" />
                     </LinearLayout>
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- Full Page Card -->
+            <!-- Mode 2: Full Page / Profile Scraper Panel -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/panelFullPage"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
+                android:layout_marginTop="6dp"
                 android:visibility="gone"
                 app:cardCornerRadius="12dp"
                 app:cardElevation="2dp">
@@ -147,59 +171,62 @@
                     android:padding="10dp">
 
                     <com.google.android.material.textfield.TextInputLayout
+                        style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:hint="Profile URL or @username">
+                        android:hint="Profile URL or @username (e.g. https://x.com/nasa/media)">
 
                         <com.google.android.material.textfield.TextInputEditText
                             android:id="@+id/etProfileUrl"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:singleLine="true"
                             android:inputType="textUri"
-                            android:textSize="13sp" />
+                            android:singleLine="true"
+                            android:textSize="12sp" />
                     </com.google.android.material.textfield.TextInputLayout>
 
-                    <!-- Scroll Mode + Custom Delay Row -->
+                    <!-- Scroll Mode & Custom Delay Row -->
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:orientation="horizontal"
+                        android:layout_marginTop="6dp"
                         android:gravity="center_vertical"
-                        android:layout_marginTop="6dp">
+                        android:orientation="horizontal">
 
                         <com.google.android.material.button.MaterialButtonToggleGroup
                             android:id="@+id/scrollModeGroup"
                             android:layout_width="0dp"
                             android:layout_height="wrap_content"
-                            android:layout_weight="1"
-                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1.5"
                             app:singleSelection="true"
                             app:selectionRequired="true"
                             app:checkedButton="@id/btnScrollSlow">
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnScrollSlow"
-                                style="?attr/materialButtonOutlinedStyle"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
                                 android:layout_width="0dp"
-                                android:layout_height="wrap_content"
+                                android:layout_height="36dp"
                                 android:layout_weight="1"
                                 android:text="Slow Scroll"
                                 android:textSize="11sp" />
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnScrollEnd"
-                                style="?attr/materialButtonOutlinedStyle"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
                                 android:layout_width="0dp"
-                                android:layout_height="wrap_content"
+                                android:layout_height="36dp"
                                 android:layout_weight="1"
-                                android:text="Jump to End"
+                                android:text="Jump End"
                                 android:textSize="11sp" />
                         </com.google.android.material.button.MaterialButtonToggleGroup>
 
                         <com.google.android.material.textfield.TextInputLayout
-                            android:layout_width="95dp"
+                            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                            android:layout_width="0dp"
                             android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="0.8"
                             android:hint="Delay (s)">
 
                             <com.google.android.material.textfield.TextInputEditText
@@ -213,195 +240,248 @@
                         </com.google.android.material.textfield.TextInputLayout>
                     </LinearLayout>
 
-                    <!-- Start / Stop / Duplicate Check Row -->
+                    <!-- Start / Pause-Resume / Stop Row -->
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:layout_marginTop="6dp">
+                        android:layout_marginTop="6dp"
+                        android:orientation="horizontal">
 
                         <com.google.android.material.button.MaterialButton
                             android:id="@+id/btnStartFullPage"
                             android:layout_width="0dp"
-                            android:layout_height="wrap_content"
+                            android:layout_height="38dp"
+                            android:layout_marginEnd="6dp"
                             android:layout_weight="1"
-                            android:layout_marginEnd="4dp"
                             android:text="Start"
                             android:textSize="12sp" />
 
                         <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnStopFullPage"
-                            style="?attr/materialButtonOutlinedStyle"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_marginEnd="4dp"
-                            android:text="Stop"
+                            android:id="@+id/btnPauseResumeScroll"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1"
+                            android:enabled="false"
+                            android:text="Pause"
                             android:textSize="12sp" />
 
                         <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnDuplicatePrompt"
-                            style="@style/Widget.Material3.Button.TonalButton"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:text="Duplicates"
+                            android:id="@+id/btnStopFullPage"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_weight="1"
+                            android:text="Stop"
                             android:textSize="12sp" />
                     </LinearLayout>
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- Status Banner -->
+            <!-- Mode 3: Free Browse / Current Page Capture Panel (DMs, Reposts, Bookmarks, Any Page) -->
             <com.google.android.material.card.MaterialCardView
+                android:id="@+id/panelBrowse"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
-                app:cardCornerRadius="8dp"
-                app:cardBackgroundColor="?attr/colorSurfaceVariant">
+                android:layout_marginTop="6dp"
+                android:visibility="gone"
+                app:cardCornerRadius="12dp"
+                app:cardElevation="2dp">
 
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:orientation="vertical"
-                    android:padding="8dp">
+                    android:padding="10dp">
+
+                    <TextView
+                        android:id="@+id/tvBrowsePageInfo"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="Navigate freely below (Reposts, DMs, Bookmarks, Profiles), then tap Capture Page."
+                        android:textSize="12sp" />
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:orientation="horizontal">
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnStartBrowseCapture"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1.2"
+                            android:text="Capture Page"
+                            android:textSize="12sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnScanCurrentDom"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_marginEnd="6dp"
+                            android:layout_weight="1"
+                            android:text="Scan Now"
+                            android:textSize="12sp" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnStopBrowseCapture"
+                            style="@style/Widget.Material3.Button.OutlinedButton"
+                            android:layout_width="0dp"
+                            android:layout_height="38dp"
+                            android:layout_weight="0.8"
+                            android:text="Stop"
+                            android:textSize="12sp" />
+                    </LinearLayout>
+                </LinearLayout>
+            </com.google.android.material.card.MaterialCardView>
+
+            <!-- Status + Duplicate Policy Bar -->
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
 
                     <TextView
                         android:id="@+id/tvStatus"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="Status: Ready. Tap 'Sign In to X' for private accounts."
-                        android:textStyle="bold"
-                        android:textSize="12sp" />
+                        android:text="Ready. Verified: 0 | Failed: 0 | Duplicates Skipped: 0"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
 
                     <TextView
                         android:id="@+id/tvFolderTarget"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="2dp"
-                        android:text="Save Path: Downloads/XMedia/[Username or Link]/Videos &amp; Pictures"
+                        android:text="Saving to: Downloads/XMedia/Link/Videos &amp; Pictures"
                         android:textSize="11sp" />
                 </LinearLayout>
-            </com.google.android.material.card.MaterialCardView>
 
-            <!-- Embedded X Browser -->
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnDuplicatePrompt"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="wrap_content"
+                    android:layout_height="36dp"
+                    android:text="Duplicates"
+                    android:textSize="11sp" />
+            </LinearLayout>
+
+            <!-- Embedded Authenticated WebView -->
             <WebView
                 android:id="@+id/xWebView"
                 android:layout_width="match_parent"
                 android:layout_height="0dp"
-                android:layout_weight="1"
-                android:layout_marginTop="8dp" />
+                android:layout_marginTop="6dp"
+                android:layout_weight="1" />
         </LinearLayout>
 
-        <!-- TAB 2: DOWNLOAD QUEUE & FAILED RETRY -->
+        <!-- =============================================================== -->
+        <!-- TAB 2: QUEUE & VERIFICATION                                     -->
+        <!-- =============================================================== -->
         <LinearLayout
             android:id="@+id/tabQueue"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:orientation="vertical"
-            android:background="?android:attr/colorBackground"
-            android:padding="12dp"
+            android:paddingHorizontal="12dp"
             android:visibility="gone">
 
-            <LinearLayout
+            <TextView
+                android:id="@+id/tvQueueSummary"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="horizontal"
-                android:gravity="center_vertical"
-                android:layout_marginBottom="8dp">
+                android:paddingVertical="4dp"
+                android:text="Verified: 0 | Failed: 0 | Duplicates Skipped: 0"
+                android:textSize="13sp"
+                android:textStyle="bold" />
 
-                <TextView
-                    android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
-                    android:text="Download Queue"
-                    android:textSize="19sp"
-                    android:textStyle="bold" />
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnRetryAllFailed"
-                    style="@style/Widget.Material3.Button.TonalButton"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:text="Retry All"
-                    android:textSize="12sp" />
-
-                <com.google.android.material.button.MaterialButton
-                    android:id="@+id/btnClearQueueList"
-                    style="?attr/materialButtonOutlinedStyle"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="Clear View"
-                    android:textSize="12sp" />
-            </LinearLayout>
-
-            <!-- Queue Summary Card -->
-            <com.google.android.material.card.MaterialCardView
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                app:cardCornerRadius="10dp"
-                app:cardBackgroundColor="?attr/colorSurfaceVariant">
-
-                <TextView
-                    android:id="@+id/tvQueueSummary"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:padding="10dp"
-                    android:text="Verified: 0 | Failed: 0 | Duplicates Skipped: 0"
-                    android:textStyle="bold"
-                    android:textSize="12sp" />
-            </com.google.android.material.card.MaterialCardView>
-
-            <!-- Queue Filter Buttons -->
             <com.google.android.material.button.MaterialButtonToggleGroup
                 android:id="@+id/queueFilterGroup"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="8dp"
                 app:singleSelection="true"
                 app:selectionRequired="true"
                 app:checkedButton="@id/btnFilterAll">
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnFilterAll"
-                    style="?attr/materialButtonOutlinedStyle"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
+                    android:layout_height="36dp"
                     android:layout_weight="1"
                     android:text="All"
                     android:textSize="11sp" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnFilterSaved"
-                    style="?attr/materialButtonOutlinedStyle"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
+                    android:layout_height="36dp"
                     android:layout_weight="1"
-                    android:text="Verified"
+                    android:text="Saved"
                     android:textSize="11sp" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnFilterFailed"
-                    style="?attr/materialButtonOutlinedStyle"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
+                    android:layout_height="36dp"
                     android:layout_weight="1"
                     android:text="Failed"
                     android:textSize="11sp" />
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnFilterSkipped"
-                    style="?attr/materialButtonOutlinedStyle"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
                     android:layout_width="0dp"
-                    android:layout_height="wrap_content"
-                    android:layout_weight="1"
+                    android:layout_height="36dp"
+                    android:layout_weight="1.2"
                     android:text="Duplicates"
                     android:textSize="11sp" />
             </com.google.android.material.button.MaterialButtonToggleGroup>
 
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:orientation="horizontal">
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnRetryAllFailed"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_marginEnd="6dp"
+                    android:layout_weight="1"
+                    android:text="Retry All Failed"
+                    android:textSize="12sp" />
+
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnClearQueueList"
+                    style="@style/Widget.Material3.Button.OutlinedButton"
+                    android:layout_width="0dp"
+                    android:layout_height="38dp"
+                    android:layout_weight="1"
+                    android:text="Clear View"
+                    android:textSize="12sp" />
+            </LinearLayout>
+
             <ScrollView
                 android:layout_width="match_parent"
                 android:layout_height="0dp"
-                android:layout_weight="1"
-                android:layout_marginTop="8dp">
+                android:layout_marginTop="8dp"
+                android:layout_weight="1">
 
                 <LinearLayout
                     android:id="@+id/queueItemsContainer"
@@ -411,32 +491,27 @@
             </ScrollView>
         </LinearLayout>
 
-        <!-- TAB 3: SETTINGS, STORAGE & CRASH LOGS -->
+        <!-- =============================================================== -->
+        <!-- TAB 3: SETTINGS & DIAGNOSTICS                                   -->
+        <!-- =============================================================== -->
         <ScrollView
             android:id="@+id/tabSettings"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:background="?android:attr/colorBackground"
-            android:padding="12dp"
+            android:paddingHorizontal="12dp"
             android:visibility="gone">
 
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:orientation="vertical">
+                android:orientation="vertical"
+                android:paddingBottom="24dp">
 
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="Settings &amp; Storage"
-                    android:textSize="19sp"
-                    android:textStyle="bold"
-                    android:layout_marginBottom="10dp" />
-
-                <!-- Download & Verification Rules -->
+                <!-- Download Preferences Card -->
                 <com.google.android.material.card.MaterialCardView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
                     app:cardCornerRadius="12dp"
                     app:cardElevation="2dp">
 
@@ -449,38 +524,39 @@
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:text="Download &amp; Verification Rules"
-                            android:textStyle="bold"
+                            android:text="Download &amp; Media Preferences"
                             android:textSize="14sp"
-                            android:layout_marginBottom="6dp" />
+                            android:textStyle="bold" />
 
                         <com.google.android.material.materialswitch.MaterialSwitch
                             android:id="@+id/switchAutoRetry"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
                             android:checked="true"
-                            android:text="Auto-retry failed or incomplete downloads" />
+                            android:text="Auto-retry failed or unverified downloads" />
 
                         <com.google.android.material.materialswitch.MaterialSwitch
                             android:id="@+id/switchDownloadVideos"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:checked="true"
-                            android:text="Download Videos (Highest HD MP4)" />
+                            android:text="Download Videos (MP4)" />
 
                         <com.google.android.material.materialswitch.MaterialSwitch
                             android:id="@+id/switchDownloadPictures"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:checked="true"
-                            android:text="Download Pictures (Full Original / 4K Quality)" />
+                            android:text="Download Pictures (Original 4K)" />
 
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="8dp"
-                            android:text="Duplicate File Handling Policy"
-                            android:textSize="13sp" />
+                            android:text="Duplicate File Policy:"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
 
                         <com.google.android.material.button.MaterialButtonToggleGroup
                             android:id="@+id/duplicatePolicyGroup"
@@ -493,70 +569,86 @@
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnDupNo"
-                                style="?attr/materialButtonOutlinedStyle"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
                                 android:layout_width="0dp"
-                                android:layout_height="wrap_content"
+                                android:layout_height="38dp"
                                 android:layout_weight="1"
-                                android:text="No (Skip Duplicates)"
-                                android:textSize="11sp" />
+                                android:text="No (Ask / Skip)"
+                                android:textSize="12sp" />
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnDupAlways"
-                                style="?attr/materialButtonOutlinedStyle"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
                                 android:layout_width="0dp"
-                                android:layout_height="wrap_content"
+                                android:layout_height="38dp"
                                 android:layout_weight="1"
-                                android:text="Yes, Always Redownload"
-                                android:textSize="11sp" />
+                                android:text="Yes Always"
+                                android:textSize="12sp" />
                         </com.google.android.material.button.MaterialButtonToggleGroup>
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
+                <!-- Scrolling Behavior Card -->
+                <com.google.android.material.card.MaterialCardView
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="10dp"
+                    app:cardCornerRadius="12dp"
+                    app:cardElevation="2dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="12dp">
 
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="10dp"
-                            android:text="Full-Page Scroll Mode &amp; Custom Delay"
-                            android:textSize="13sp" />
+                            android:text="Full-Page Scrolling Behavior"
+                            android:textSize="14sp"
+                            android:textStyle="bold" />
 
                         <com.google.android.material.button.MaterialButtonToggleGroup
                             android:id="@+id/settingsScrollModeGroup"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
+                            android:layout_marginTop="6dp"
                             app:singleSelection="true"
                             app:selectionRequired="true"
                             app:checkedButton="@id/btnSettingsScrollSlow">
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnSettingsScrollSlow"
-                                style="?attr/materialButtonOutlinedStyle"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
                                 android:layout_width="0dp"
-                                android:layout_height="wrap_content"
+                                android:layout_height="38dp"
                                 android:layout_weight="1"
                                 android:text="Slow Scroll"
-                                android:textSize="11sp" />
+                                android:textSize="12sp" />
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnSettingsScrollEnd"
-                                style="?attr/materialButtonOutlinedStyle"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
                                 android:layout_width="0dp"
-                                android:layout_height="wrap_content"
+                                android:layout_height="38dp"
                                 android:layout_weight="1"
-                                android:text="Jump to End of Page"
-                                android:textSize="11sp" />
+                                android:text="Jump to End"
+                                android:textSize="12sp" />
                         </com.google.android.material.button.MaterialButtonToggleGroup>
 
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:orientation="horizontal"
+                            android:layout_marginTop="8dp"
                             android:gravity="center_vertical"
-                            android:layout_marginTop="6dp">
+                            android:orientation="horizontal">
 
                             <com.google.android.material.textfield.TextInputLayout
+                                style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_weight="1"
-                                android:layout_marginEnd="8dp"
                                 android:hint="Custom Scroll Delay (seconds)">
 
                                 <com.google.android.material.textfield.TextInputEditText
@@ -565,20 +657,20 @@
                                     android:layout_height="wrap_content"
                                     android:inputType="numberDecimal"
                                     android:singleLine="true"
-                                    android:text="2.5"
-                                    android:textSize="13sp" />
+                                    android:text="2.5" />
                             </com.google.android.material.textfield.TextInputLayout>
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnSaveCustomDelay"
                                 android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
+                                android:layout_height="44dp"
+                                android:layout_marginStart="8dp"
                                 android:text="Apply" />
                         </LinearLayout>
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
-                <!-- Long-Term Storage & Cache Card -->
+                <!-- Crash & Debug Logs Card -->
                 <com.google.android.material.card.MaterialCardView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -595,97 +687,40 @@
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:text="Long-Term Memory &amp; Device Storage"
-                            android:textStyle="bold"
+                            android:text="Crash &amp; Debug Diagnostics"
                             android:textSize="14sp"
-                            android:layout_marginBottom="4dp" />
-
-                        <TextView
-                            android:id="@+id/tvStorageStats"
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:text="Verified DB: 0 items | Device Free: 0.0 GB | Cache: 0.0 MB"
-                            android:textSize="12sp"
-                            android:layout_marginBottom="8dp" />
-
-                        <LinearLayout
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:orientation="horizontal">
-
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btnClearWebCache"
-                                style="?attr/materialButtonOutlinedStyle"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:layout_marginEnd="6dp"
-                                android:text="Clear Web Cache"
-                                android:textSize="12sp" />
-
-                            <com.google.android.material.button.MaterialButton
-                                android:id="@+id/btnResetHistory"
-                                style="?attr/materialButtonOutlinedStyle"
-                                android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
-                                android:text="Reset History"
-                                android:textSize="12sp" />
-                        </LinearLayout>
-                    </LinearLayout>
-                </com.google.android.material.card.MaterialCardView>
-
-                <!-- Debug & Crash Logs Card -->
-                <com.google.android.material.card.MaterialCardView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="10dp"
-                    android:layout_marginBottom="12dp"
-                    app:cardCornerRadius="12dp"
-                    app:cardElevation="2dp">
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="vertical"
-                        android:padding="12dp">
-
-                        <TextView
-                            android:layout_width="match_parent"
-                            android:layout_height="wrap_content"
-                            android:text="Debug &amp; Crash Diagnostics"
-                            android:textStyle="bold"
-                            android:textSize="14sp"
-                            android:layout_marginBottom="4dp" />
+                            android:textStyle="bold" />
 
                         <TextView
                             android:id="@+id/tvCrashStatus"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:text="Auto-crash capture active."
-                            android:textSize="12sp"
-                            android:layout_marginBottom="8dp" />
+                            android:layout_marginTop="4dp"
+                            android:text="Auto-crash capture active. No crashes recorded."
+                            android:textSize="12sp" />
 
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
                             android:orientation="horizontal">
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnExportLogs"
                                 android:layout_width="0dp"
-                                android:layout_height="wrap_content"
-                                android:layout_weight="1"
+                                android:layout_height="38dp"
                                 android:layout_marginEnd="6dp"
+                                android:layout_weight="1"
                                 android:text="Export Log File"
                                 android:textSize="12sp" />
 
                             <com.google.android.material.button.MaterialButton
                                 android:id="@+id/btnClearLogs"
-                                style="?attr/materialButtonOutlinedStyle"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:text="Clear Log"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="38dp"
+                                android:layout_weight="1"
+                                android:text="Clear Logs"
                                 android:textSize="12sp" />
                         </LinearLayout>
 
@@ -694,22 +729,41 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="8dp"
-                            android:padding="8dp"
-                            android:background="?attr/colorSurfaceVariant"
                             android:fontFamily="monospace"
-                            android:textSize="10sp"
-                            android:text="No recent log entries." />
+                            android:maxLines="8"
+                            android:text="No log entries yet."
+                            android:textSize="10sp" />
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
+
+                <!-- Red Delete All Data Button & Description at Bottom of Settings -->
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnDeleteAllData"
+                    android:layout_width="match_parent"
+                    android:layout_height="48dp"
+                    android:layout_marginTop="16dp"
+                    android:text="Delete All Data"
+                    android:textColor="#FFFFFF"
+                    android:textStyle="bold"
+                    app:backgroundTint="#D32F2F"
+                    app:cornerRadius="12dp" />
+
+                <TextView
+                    android:id="@+id/tvDeleteAllDescription"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:paddingHorizontal="4dp"
+                    android:text="Deletes all saved app settings and preferences, download &amp; duplicate memory (download_history_db.json), debug/crash logs, WebView cache &amp; X login cookies, and all downloaded media files inside Downloads/XMedia on your device."
+                    android:textSize="12sp" />
             </LinearLayout>
         </ScrollView>
     </FrameLayout>
 
-    <!-- Bottom Navigation Menu -->
+    <!-- Bottom Navigation -->
     <com.google.android.material.bottomnavigation.BottomNavigationView
         android:id="@+id/bottomNav"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         app:menu="@menu/bottom_nav_menu" />
-
 </LinearLayout>
