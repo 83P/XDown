@@ -3,24 +3,36 @@ package com.example.xmediadownloader
 import android.annotation.SuppressLint
 import android.app.DownloadManager
 import android.content.ClipboardManager
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.database.Cursor
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.graphics.Typeface
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.StatFs
 import android.provider.MediaStore
+import android.util.LruCache
+import android.util.Size
+import android.view.Gravity
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -46,6 +58,8 @@ import org.json.JSONObject
 import java.io.File
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -62,10 +76,13 @@ class MainActivity : AppCompatActivity() {
     // Download Tab Views
     private lateinit var panelLinks: MaterialCardView
     private lateinit var panelFullPage: MaterialCardView
+    private lateinit var panelBrowse: MaterialCardView
     private lateinit var etMultiLinks: TextInputEditText
     private lateinit var etProfileUrl: TextInputEditText
     private lateinit var etCustomDelay: TextInputEditText
     private lateinit var scrollModeGroup: MaterialButtonToggleGroup
+    private lateinit var btnPauseResumeScroll: MaterialButton
+    private lateinit var tvBrowsePageInfo: TextView
     private lateinit var tvStatus: TextView
     private lateinit var tvFolderTarget: TextView
     private lateinit var webView: WebView
@@ -82,7 +99,6 @@ class MainActivity : AppCompatActivity() {
     private lateinit var duplicatePolicyGroup: MaterialButtonToggleGroup
     private lateinit var settingsScrollModeGroup: MaterialButtonToggleGroup
     private lateinit var etSettingsCustomDelay: TextInputEditText
-    private lateinit var tvStorageStats: TextView
     private lateinit var tvCrashStatus: TextView
     private lateinit var tvLogPreview: TextView
 
@@ -92,11 +108,25 @@ class MainActivity : AppCompatActivity() {
     private val queueEntries = mutableListOf<QueueEntry>()
     private val downloadedHistoryMap = linkedMapOf<String, HistoryRecord>()
 
+    // Thumbnail Memory Cache & Generation Token (incremented on Clear View to discard stale loads)
+    private val thumbnailCache = object : LruCache<String, Bitmap>(24 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+    private var queueViewGeneration = 0
+
     private var activeFolder = "Link"
     private var isFullPageMode = false
+    private var isScrollPaused = false
+    private var isBrowseCaptureMode = false
     private var isCapturingActive = false
     private var currentPageFinished = false
     private var isSyncingDelayInputs = false
+
+    // Download-Tab Batch/Operation Counters (reset automatically on each new batch/operation)
+    private var currentBatchId = 0
+    private var batchVerifiedCount = 0
+    private var batchFailedCount = 0
+    private var batchSkippedCount = 0
 
     // Duplicate Handling State (batch flags reset automatically on each new operation/start)
     private var allowDuplicatesForCurrentBatch = false
@@ -133,8 +163,10 @@ class MainActivity : AppCompatActivity() {
     )
 
     data class QueueEntry(
+        val batchId: Int,
         val mediaKey: String,
         val url: String,
+        val thumbnailUrl: String?,
         val fileName: String,
         val folder: String,
         val type: String,
@@ -149,6 +181,7 @@ class MainActivity : AppCompatActivity() {
     data class PendingDuplicateItem(
         val mediaKey: String,
         val mediaUrl: String,
+        val thumbnailUrl: String?,
         val folder: String,
         val type: String,
         val existingRecord: HistoryRecord
@@ -169,8 +202,10 @@ class MainActivity : AppCompatActivity() {
         setupWebView()
         setupDownloadButtons()
 
-        logEvent("INFO", "App started. Verified history items: ${downloadedHistoryMap.size}")
-        refreshStorageAndLogsUI()
+        resetBatchCounters()
+        renderQueueUI()
+        logEvent("INFO", "App started. Permanent duplicate DB items: ${downloadedHistoryMap.size}")
+        refreshLogsUI()
     }
 
     override fun onDestroy() {
@@ -274,8 +309,38 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 2. DETERMINISTIC NAMING, LONG-TERM MEMORY & ANTI-DUPLICATION
+    // 2. BATCH COUNTERS vs QUEUE VIEW CLEAR & DETERMINISTIC NAMING
     // =========================================================================
+    /**
+     * Resets ONLY the Download tab's batch/operation counters without clearing the Queue tab.
+     */
+    private fun resetBatchCounters() {
+        currentBatchId++
+        batchVerifiedCount = 0
+        batchFailedCount = 0
+        batchSkippedCount = 0
+        updateLiveStatusBanner()
+    }
+
+    /**
+     * Clears the Queue tab list, removes all item views, evicts all cached thumbnails,
+     * and resets the Queue tab's counters to 0 (preserving permanent anti-duplication history).
+     */
+    private fun clearQueueViewAndThumbnails() {
+        queueViewGeneration++
+        queueEntries.clear()
+        thumbnailCache.evictAll()
+        if (::queueItemsContainer.isInitialized) {
+            queueItemsContainer.removeAllViews()
+        }
+        if (::tvQueueSummary.isInitialized) {
+            tvQueueSummary.text = "Verified: 0 | Failed: 0 | Duplicates Skipped: 0"
+        }
+        if (::tabQueue.isInitialized && tabQueue.visibility == View.VISIBLE) {
+            renderQueueUI()
+        }
+    }
+
     private fun extractCanonicalMediaKey(url: String, type: String): String {
         if (type == "video") {
             val vidId = Regex("/(?:ext_tw_video|amplify_video|tweet_video|med)/(\\d+)/").find(url)?.groupValues?.get(1)
@@ -379,20 +444,6 @@ class MainActivity : AppCompatActivity() {
                     redownloadCount = obj.optInt("redownloadCount", 0)
                 )
             }
-            downloadedHistoryMap.values.toList().takeLast(50).reversed().forEach { rec ->
-                queueEntries.add(
-                    QueueEntry(
-                        mediaKey = rec.mediaKey,
-                        url = rec.url,
-                        fileName = rec.fileName,
-                        folder = rec.folder,
-                        type = rec.type,
-                        status = "SAVED",
-                        detailMessage = "Verified (${formatBytes(rec.fileSizeBytes)})",
-                        timestamp = rec.timestamp
-                    )
-                )
-            }
         } catch (e: Exception) {
             logEvent("ERROR", "Failed to load history DB: ${e.message}")
         }
@@ -422,7 +473,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 3. 5-OPTION DUPLICATE FILE POP-UP (INCLUDING "NO FOR BATCH / DON'T ASK AGAIN")
+    // 3. 5-OPTION DUPLICATE FILE POP-UP
     // =========================================================================
     private fun enqueueDuplicatePrompt(item: PendingDuplicateItem) {
         pendingDuplicatePrompts.addLast(item)
@@ -498,11 +549,9 @@ class MainActivity : AppCompatActivity() {
 
             when (choice) {
                 0 -> {
-                    // "No": Skip just this 1 file
                     recordSkippedDuplicate(nextItem, "Skipped (User chose No)")
                 }
                 1 -> {
-                    // "No for batch": Skip & don't ask again for this current page/link/user operation
                     skipDuplicatesForCurrentBatch = true
                     allowDuplicatesForCurrentBatch = false
                     logEvent("DUPLICATES", "User selected NO FOR BATCH (Don't ask again for current operation)")
@@ -516,11 +565,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 2 -> {
-                    // "Yes": One file and one-time duplicate download
                     startApprovedDuplicateDownload(nextItem)
                 }
                 3 -> {
-                    // "Yes for batch": Download duplicates only in this batch/page
                     allowDuplicatesForCurrentBatch = true
                     skipDuplicatesForCurrentBatch = false
                     logEvent("DUPLICATES", "User selected YES FOR BATCH")
@@ -531,7 +578,6 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 4 -> {
-                    // "Yes always": Always download duplicates in memory
                     allowDuplicatesForCurrentBatch = false
                     skipDuplicatesForCurrentBatch = false
                     prefs.edit().putString("duplicate_policy", "ALWAYS").apply()
@@ -637,11 +683,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun recordSkippedDuplicate(item: PendingDuplicateItem, reason: String) {
+        batchSkippedCount++
         queueEntries.add(
             0,
             QueueEntry(
+                batchId = currentBatchId,
                 mediaKey = item.mediaKey,
                 url = item.mediaUrl,
+                thumbnailUrl = item.thumbnailUrl,
                 fileName = item.existingRecord.fileName,
                 folder = item.folder,
                 type = item.type,
@@ -667,6 +716,7 @@ class MainActivity : AppCompatActivity() {
         startVerifiedDownloadTask(
             canonicalKey = item.mediaKey,
             mediaUrl = item.mediaUrl,
+            thumbnailUrl = item.thumbnailUrl,
             folder = item.folder,
             type = item.type,
             fileName = copyFileName,
@@ -676,7 +726,133 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 4. DEVICE STORAGE CAPACITY CHECK & 10-SECOND AUTO-MONITOR
+    // 4. DELETE ALL DATA (SETTINGS, DUPLICATES DB, LOGS, CACHE & DEVICE STORAGE)
+    // =========================================================================
+    private fun promptDeleteAllData() {
+        val message = "Are you sure you want to delete all the:\n\n" +
+            "• Saved App Settings & Preferences (xdown_prefs)\n" +
+            "• Duplicate & Download Memory Database (download_history_db.json)\n" +
+            "• Debug & Crash Logs (xdown_debug_crash.log)\n" +
+            "• WebView Cache, Storage & X Login Cookies\n" +
+            "• Downloaded Media Files in Device Storage (Downloads/XMedia)"
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Delete All Data?")
+            .setMessage(message)
+            .setPositiveButton("Yes, Delete All") { d, _ ->
+                d.dismiss()
+                executeDeleteAllData()
+            }
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(Color.parseColor("#D32F2F"))
+    }
+
+    private fun executeDeleteAllData() {
+        // 1. Stop any running batch, browse capture, or scrolling
+        isFullPageMode = false
+        isScrollPaused = false
+        isBrowseCaptureMode = false
+        isCapturingActive = false
+        allowDuplicatesForCurrentBatch = false
+        skipDuplicatesForCurrentBatch = false
+        allowNextSingleDuplicateOnce = false
+        btnPauseResumeScroll.isEnabled = false
+        btnPauseResumeScroll.text = "Pause"
+        webView.evaluateJavascript("window.stopAutoScroll = true; window.pauseAutoScroll = false;", null)
+
+        // 2. Clear in-memory maps, queues, thumbnail cache & counters
+        downloadedHistoryMap.clear()
+        batchDiscoveredKeys.clear()
+        inFlightKeys.clear()
+        pendingDuplicatePrompts.clear()
+        resetBatchCounters()
+        clearQueueViewAndThumbnails()
+
+        // 3. Clear SharedPreferences & JSON / Log files
+        prefs.edit().clear().commit()
+        if (historyFile.exists()) historyFile.delete()
+        if (logFile.exists()) logFile.delete()
+
+        // 4. Clear WebView cache, storage & cookies
+        webView.clearCache(true)
+        webView.clearHistory()
+        webView.clearFormData()
+        WebStorage.getInstance().deleteAllData()
+        CookieManager.getInstance().removeAllCookies(null)
+        CookieManager.getInstance().flush()
+        cacheDir.deleteRecursively()
+        codeCacheDir.deleteRecursively()
+
+        // 5. Delete Downloads/XMedia from device storage in background
+        lifecycleScope.launch(Dispatchers.IO) {
+            val deletedCount = deleteXMediaFromDeviceStorage()
+            withContext(Dispatchers.Main) {
+                isSyncingDelayInputs = true
+                switchAutoRetry.isChecked = true
+                switchDownloadVideos.isChecked = true
+                switchDownloadPictures.isChecked = true
+                duplicatePolicyGroup.check(R.id.btnDupNo)
+                scrollModeGroup.check(R.id.btnScrollSlow)
+                settingsScrollModeGroup.check(R.id.btnSettingsScrollSlow)
+                etCustomDelay.setText("2.5")
+                etSettingsCustomDelay.setText("2.5")
+                isSyncingDelayInputs = false
+
+                refreshLogsUI()
+                Toast.makeText(
+                    this@MainActivity,
+                    "All data deleted ($deletedCount file(s) removed from Downloads/XMedia)",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    private fun deleteXMediaFromDeviceStorage(): Int {
+        var deletedCount = 0
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val projection = arrayOf(MediaStore.Downloads._ID)
+            val selection = "${MediaStore.Downloads.RELATIVE_PATH} LIKE ?"
+            val selectionArgs = arrayOf("${Environment.DIRECTORY_DOWNLOADS}/XMedia%")
+            try {
+                contentResolver.query(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    null
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(MediaStore.Downloads._ID)
+                    while (cursor.moveToNext()) {
+                        if (idIdx >= 0) {
+                            val id = cursor.getLong(idIdx)
+                            val uri = ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                            deletedCount += contentResolver.delete(uri, null, null)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            val xmediaDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "XMedia"
+            )
+            if (xmediaDir.exists()) {
+                val fileCount = xmediaDir.walkTopDown().count { it.isFile }
+                xmediaDir.deleteRecursively()
+                if (deletedCount == 0) deletedCount = fileCount
+            }
+        } catch (_: Exception) {
+        }
+        return deletedCount
+    }
+
+    // =========================================================================
+    // 5. DEVICE STORAGE CAPACITY CHECK & 10-SECOND AUTO-MONITOR
     // =========================================================================
     private fun getAvailableDeviceBytes(): Long {
         return try {
@@ -770,19 +946,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun calculateCacheSizeMb(): Double {
-        fun dirSize(dir: File?): Long {
-            if (dir == null || !dir.exists()) return 0L
-            var sum = 0L
-            dir.listFiles()?.forEach { f ->
-                sum += if (f.isDirectory) dirSize(f) else f.length()
-            }
-            return sum
-        }
-        val bytes = dirSize(cacheDir) + dirSize(codeCacheDir)
-        return bytes / (1024.0 * 1024.0)
-    }
-
     private fun formatBytes(bytes: Long): String {
         if (bytes <= 0L) return "0 B"
         val kb = bytes / 1024.0
@@ -796,7 +959,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 5. UI BINDING, SCROLL SETTINGS & NAVIGATION
+    // 6. UI BINDING, SCROLL CONTROLS & NAVIGATION
     // =========================================================================
     private fun bindViews() {
         tabDownload = findViewById(R.id.tabDownload)
@@ -805,10 +968,13 @@ class MainActivity : AppCompatActivity() {
 
         panelLinks = findViewById(R.id.panelLinks)
         panelFullPage = findViewById(R.id.panelFullPage)
+        panelBrowse = findViewById(R.id.panelBrowse)
         etMultiLinks = findViewById(R.id.etMultiLinks)
         etProfileUrl = findViewById(R.id.etProfileUrl)
         etCustomDelay = findViewById(R.id.etCustomDelay)
         scrollModeGroup = findViewById(R.id.scrollModeGroup)
+        btnPauseResumeScroll = findViewById(R.id.btnPauseResumeScroll)
+        tvBrowsePageInfo = findViewById(R.id.tvBrowsePageInfo)
         tvStatus = findViewById(R.id.tvStatus)
         tvFolderTarget = findViewById(R.id.tvFolderTarget)
         webView = findViewById(R.id.xWebView)
@@ -822,7 +988,6 @@ class MainActivity : AppCompatActivity() {
         duplicatePolicyGroup = findViewById(R.id.duplicatePolicyGroup)
         settingsScrollModeGroup = findViewById(R.id.settingsScrollModeGroup)
         etSettingsCustomDelay = findViewById(R.id.etSettingsCustomDelay)
-        tvStorageStats = findViewById(R.id.tvStorageStats)
         tvCrashStatus = findViewById(R.id.tvCrashStatus)
         tvLogPreview = findViewById(R.id.tvLogPreview)
     }
@@ -835,8 +1000,10 @@ class MainActivity : AppCompatActivity() {
     private fun applyLiveScrollConfigToWebView() {
         val mode = prefs.getString("scroll_mode", "SLOW") ?: "SLOW"
         val delayMs = getScrollDelayMs()
+        val paused = if (isScrollPaused) "true" else "false"
         val js = """
             if (window.updateScrollConfig) {
+                window.pauseAutoScroll = $paused;
                 window.updateScrollConfig('$mode', $delayMs);
             }
         """.trimIndent()
@@ -864,7 +1031,7 @@ class MainActivity : AppCompatActivity() {
                     tabDownload.visibility = View.GONE
                     tabQueue.visibility = View.GONE
                     tabSettings.visibility = View.VISIBLE
-                    refreshStorageAndLogsUI()
+                    refreshLogsUI()
                     true
                 }
                 else -> false
@@ -880,10 +1047,18 @@ class MainActivity : AppCompatActivity() {
                 R.id.btnTabLinks -> {
                     panelLinks.visibility = View.VISIBLE
                     panelFullPage.visibility = View.GONE
+                    panelBrowse.visibility = View.GONE
                 }
                 R.id.btnTabFullPage -> {
                     panelLinks.visibility = View.GONE
                     panelFullPage.visibility = View.VISIBLE
+                    panelBrowse.visibility = View.GONE
+                }
+                R.id.btnTabBrowse -> {
+                    panelLinks.visibility = View.GONE
+                    panelFullPage.visibility = View.GONE
+                    panelBrowse.visibility = View.VISIBLE
+                    updateBrowseContextFromWebView(webView.url)
                 }
             }
         }
@@ -906,19 +1081,22 @@ class MainActivity : AppCompatActivity() {
             retryAllFailedDownloads()
         }
 
+        // Manual reset of Queue items, Queue counters, rendered views, and cached thumbnails
         findViewById<MaterialButton>(R.id.btnClearQueueList).setOnClickListener {
-            queueEntries.clear()
-            renderQueueUI()
-            Toast.makeText(this, "Queue view cleared (verified history preserved)", Toast.LENGTH_SHORT).show()
+            clearQueueViewAndThumbnails()
+            Toast.makeText(this, "Queue view, thumbnails, and queue counters cleared", Toast.LENGTH_SHORT).show()
         }
     }
 
+    // =========================================================================
+    // 7. QUEUE UI WITH PHOTO & VIDEO THUMBNAILS (OWN QUEUE ITEM COUNTS)
+    // =========================================================================
     private fun renderQueueUI() {
-        val savedTotal = queueEntries.count { it.status == "SAVED" }
-        val failedTotal = queueEntries.count { it.status == "FAILED" }
-        val skippedTotal = queueEntries.count { it.status == "SKIPPED" }
+        val queueVerified = queueEntries.count { it.status == "SAVED" }
+        val queueFailed = queueEntries.count { it.status == "FAILED" }
+        val queueSkipped = queueEntries.count { it.status == "SKIPPED" }
         tvQueueSummary.text =
-            "Verified: $savedTotal | Failed: $failedTotal | Duplicates Skipped: $skippedTotal"
+            "Verified: $queueVerified | Failed: $queueFailed | Duplicates Skipped: $queueSkipped"
 
         queueItemsContainer.removeAllViews()
         val filtered = queueEntries.filter {
@@ -935,25 +1113,81 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        val density = resources.displayMetrics.density
+        val thumbSizePx = (56 * density).toInt()
         val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+
         filtered.take(120).forEach { entry ->
             val card = MaterialCardView(this).apply {
-                radius = 20f
+                radius = 16f
                 cardElevation = 2f
                 val lp = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
                 )
-                lp.setMargins(0, 0, 0, 14)
+                lp.setMargins(0, 0, 0, 12)
                 layoutParams = lp
             }
 
             val outerRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
-                gravity = android.view.Gravity.CENTER_VERTICAL
-                setPadding(22, 16, 22, 16)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(16, 14, 16, 14)
             }
 
+            // Rounded Thumbnail Container (56dp x 56dp)
+            val thumbCard = MaterialCardView(this).apply {
+                radius = 10 * density
+                cardElevation = 0f
+                setCardBackgroundColor(Color.parseColor("#1E242B"))
+                val lp = LinearLayout.LayoutParams(thumbSizePx, thumbSizePx)
+                lp.marginEnd = (12 * density).toInt()
+                layoutParams = lp
+            }
+
+            val thumbFrame = FrameLayout(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            }
+
+            val thumbImage = ImageView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                scaleType = ImageView.ScaleType.CENTER_CROP
+                setImageResource(
+                    if (entry.type == "video") android.R.drawable.ic_media_play
+                    else android.R.drawable.ic_menu_gallery
+                )
+            }
+            thumbFrame.addView(thumbImage)
+
+            if (entry.type == "video") {
+                val badge = TextView(this).apply {
+                    text = "▶ VID"
+                    textSize = 8f
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(Color.WHITE)
+                    setBackgroundColor(Color.parseColor("#AA000000"))
+                    setPadding(6, 2, 6, 2)
+                    val blp = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.BOTTOM or Gravity.END
+                    )
+                    layoutParams = blp
+                }
+                thumbFrame.addView(badge)
+            }
+
+            thumbCard.addView(thumbFrame)
+            outerRow.addView(thumbCard)
+            loadThumbnailAsync(entry, thumbImage)
+
+            // File Details Column
             val textCol = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
@@ -962,7 +1196,7 @@ class MainActivity : AppCompatActivity() {
             val title = TextView(this).apply {
                 text = "[${entry.type.uppercase()}] ${entry.fileName}"
                 textSize = 12f
-                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTypeface(null, Typeface.BOLD)
             }
             val sub = TextView(this).apply {
                 text = "XMedia/${entry.folder} • ${entry.status}: ${entry.detailMessage} (${timeFmt.format(Date(entry.timestamp))})"
@@ -989,6 +1223,143 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun loadThumbnailAsync(entry: QueueEntry, targetView: ImageView) {
+        val generationAtStart = queueViewGeneration
+        targetView.tag = entry.mediaKey
+        val cached = thumbnailCache.get(entry.mediaKey)
+        if (cached != null && !cached.isRecycled) {
+            targetView.setImageBitmap(cached)
+            return
+        }
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            val bmp = decodeEntryThumbnail(entry)
+            if (bmp != null) {
+                withContext(Dispatchers.Main) {
+                    if (generationAtStart == queueViewGeneration) {
+                        thumbnailCache.put(entry.mediaKey, bmp)
+                        if (targetView.tag == entry.mediaKey) {
+                            targetView.setImageBitmap(bmp)
+                        }
+                    } else {
+                        if (!bmp.isRecycled) bmp.recycle()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun decodeEntryThumbnail(entry: QueueEntry): Bitmap? {
+        // 1. Try decoding from saved local file in Downloads/XMedia/<folder>/<Videos|Pictures>/
+        val localBmp = decodeLocalSavedThumbnail(entry)
+        if (localBmp != null) return localBmp
+
+        // 2. Fallback: fetch lightweight preview thumbnail from X CDN URL
+        val previewUrl = when {
+            !entry.thumbnailUrl.isNullOrBlank() -> entry.thumbnailUrl
+            entry.type == "image" -> entry.url.replace("name=orig", "name=small")
+            else -> null
+        }
+        if (!previewUrl.isNullOrBlank()) {
+            return fetchRemoteThumbnailBitmap(previewUrl)
+        }
+        return null
+    }
+
+    private fun decodeLocalSavedThumbnail(entry: QueueEntry): Bitmap? {
+        val subFolder = if (entry.type == "video") "Videos" else "Pictures"
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/XMedia/${entry.folder}/$subFolder/"
+                val projection = arrayOf(MediaStore.Downloads._ID)
+                val selection = "${MediaStore.Downloads.RELATIVE_PATH} = ? AND ${MediaStore.Downloads.DISPLAY_NAME} = ?"
+                val selectionArgs = arrayOf(relativePath, entry.fileName)
+
+                contentResolver.query(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    projection,
+                    selection,
+                    selectionArgs,
+                    null
+                )?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idIdx = cursor.getColumnIndex(MediaStore.Downloads._ID)
+                        if (idIdx >= 0) {
+                            val uri = ContentUris.withAppendedId(
+                                MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                                cursor.getLong(idIdx)
+                            )
+                            return if (entry.type == "video") {
+                                try {
+                                    contentResolver.loadThumbnail(uri, Size(160, 160), null)
+                                } catch (_: Exception) {
+                                    extractVideoFrameFromUri(uri)
+                                }
+                            } else {
+                                contentResolver.openInputStream(uri)?.use { stream ->
+                                    val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                                    BitmapFactory.decodeStream(stream, null, opts)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                val file = File(
+                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                    "XMedia/${entry.folder}/$subFolder/${entry.fileName}"
+                )
+                if (file.exists()) {
+                    return if (entry.type == "video") {
+                        extractVideoFrameFromUri(Uri.fromFile(file))
+                    } else {
+                        val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
+                        BitmapFactory.decodeFile(file.absolutePath, opts)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return null
+    }
+
+    private fun extractVideoFrameFromUri(uri: Uri): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(this, uri)
+            retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        } catch (_: Exception) {
+            null
+        } finally {
+            try { retriever.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun fetchRemoteThumbnailBitmap(imageUrl: String): Bitmap? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(imageUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 5000
+                readTimeout = 5000
+                setRequestProperty("User-Agent", chromeUserAgent)
+                setRequestProperty("Referer", "https://x.com/")
+            }
+            if (conn.responseCode == HttpURLConnection.HTTP_OK) {
+                conn.inputStream.use { stream ->
+                    val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                    BitmapFactory.decodeStream(stream, null, opts)
+                }
+            } else null
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    // =========================================================================
+    // 8. SETTINGS CONTROLS
+    // =========================================================================
     private fun setupSettingsControls() {
         switchAutoRetry.isChecked = prefs.getBoolean("auto_retry_failed", true)
         switchDownloadVideos.isChecked = prefs.getBoolean("download_videos", true)
@@ -1070,31 +1441,6 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "Scroll delay set to ${value}s", Toast.LENGTH_SHORT).show()
         }
 
-        findViewById<MaterialButton>(R.id.btnClearWebCache).setOnClickListener {
-            webView.clearCache(true)
-            cacheDir.deleteRecursively()
-            refreshStorageAndLogsUI()
-            logEvent("CACHE", "WebView cache cleared manually")
-            Toast.makeText(this, "Web cache cleared (X login cookies kept)", Toast.LENGTH_SHORT).show()
-        }
-
-        findViewById<MaterialButton>(R.id.btnResetHistory).setOnClickListener {
-            AlertDialog.Builder(this)
-                .setTitle("Reset Long-Term Download History?")
-                .setMessage("This clears the permanent memory of verified downloads so they can be downloaded again.")
-                .setPositiveButton("Reset") { _, _ ->
-                    downloadedHistoryMap.clear()
-                    batchDiscoveredKeys.clear()
-                    inFlightKeys.clear()
-                    if (historyFile.exists()) historyFile.delete()
-                    refreshStorageAndLogsUI()
-                    logEvent("HISTORY", "Long-term download history reset by user")
-                    Toast.makeText(this, "Download history cleared", Toast.LENGTH_SHORT).show()
-                }
-                .setNegativeButton("Cancel", null)
-                .show()
-        }
-
         findViewById<MaterialButton>(R.id.btnExportLogs).setOnClickListener {
             exportLogsToDownloads()
         }
@@ -1102,19 +1448,16 @@ class MainActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btnClearLogs).setOnClickListener {
             if (logFile.exists()) logFile.delete()
             prefs.edit().remove("last_crash_time").apply()
-            refreshStorageAndLogsUI()
+            refreshLogsUI()
             Toast.makeText(this, "Logs cleared", Toast.LENGTH_SHORT).show()
+        }
+
+        findViewById<MaterialButton>(R.id.btnDeleteAllData).setOnClickListener {
+            promptDeleteAllData()
         }
     }
 
-    private fun refreshStorageAndLogsUI() {
-        val vidTotal = downloadedHistoryMap.values.count { it.type == "video" }
-        val picTotal = downloadedHistoryMap.values.count { it.type == "image" }
-        val cacheMb = String.format(Locale.US, "%.2f", calculateCacheSizeMb())
-        val freeDeviceLabel = formatBytes(getAvailableDeviceBytes())
-        tvStorageStats.text =
-            "Verified DB: ${downloadedHistoryMap.size} ($vidTotal V, $picTotal P) | Device Free: $freeDeviceLabel | Cache: $cacheMb MB"
-
+    private fun refreshLogsUI() {
         val lastCrash = prefs.getString("last_crash_time", null)
         tvCrashStatus.text = if (lastCrash != null) {
             "Last crash auto-saved at: $lastCrash (Tap Export Log File to save/share)"
@@ -1130,13 +1473,17 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 6. DOWNLOAD EXECUTION, ROBUST VERIFICATION & RETRY ENGINE
+    // 9. DOWNLOAD, PAUSE/RESUME SCROLL, FREE-BROWSE & VERIFICATION ENGINE
     // =========================================================================
     private fun setupDownloadButtons() {
         findViewById<MaterialButton>(R.id.btnLoginX).setOnClickListener {
             isCapturingActive = false
             isFullPageMode = false
-            webView.evaluateJavascript("window.stopAutoScroll = true;", null)
+            isScrollPaused = false
+            isBrowseCaptureMode = false
+            btnPauseResumeScroll.isEnabled = false
+            btnPauseResumeScroll.text = "Pause"
+            webView.evaluateJavascript("window.stopAutoScroll = true; window.pauseAutoScroll = false;", null)
             tvStatus.text = "Sign in to your X account below, then run your download."
             logEvent("AUTH", "User opened X sign-in page")
             webView.loadUrl("https://x.com/i/flow/login")
@@ -1180,13 +1527,20 @@ class MainActivity : AppCompatActivity() {
                 if (d >= 0.3f) prefs.edit().putFloat("scroll_delay_sec", d).apply()
             }
 
+            // Reset ONLY the Download tab's batch counters; keep Queue items untouched
+            resetBatchCounters()
             isFullPageMode = true
+            isScrollPaused = false
+            isBrowseCaptureMode = false
             isCapturingActive = true
             allowDuplicatesForCurrentBatch = false
             skipDuplicatesForCurrentBatch = false
             allowNextSingleDuplicateOnce = false
             batchDiscoveredKeys.clear()
             activeFolder = extractFolderName(targetUrl)
+
+            btnPauseResumeScroll.isEnabled = true
+            btnPauseResumeScroll.text = "Pause"
 
             val modeLabel = if (prefs.getString("scroll_mode", "SLOW") == "END") "Jump-to-End" else "Slow Scroll"
             logEvent("FULL_PAGE", "Started $modeLabel (${getScrollDelayMs()}ms) for @$activeFolder")
@@ -1195,19 +1549,111 @@ class MainActivity : AppCompatActivity() {
             webView.loadUrl(targetUrl)
         }
 
+        // Pause / Resume scrolling without stopping the active batch/operation
+        btnPauseResumeScroll.setOnClickListener {
+            if (!isFullPageMode) return@setOnClickListener
+            isScrollPaused = !isScrollPaused
+            if (isScrollPaused) {
+                btnPauseResumeScroll.text = "Resume"
+                webView.evaluateJavascript("window.pauseAutoScroll = true;", null)
+                logEvent("SCROLL", "Auto-scroll paused by user (capture still active)")
+                tvStatus.text = "Scroll Paused — Verified: $batchVerifiedCount | Failed: $batchFailedCount | Duplicates Skipped: $batchSkippedCount (@$activeFolder)"
+            } else {
+                btnPauseResumeScroll.text = "Pause"
+                val mode = prefs.getString("scroll_mode", "SLOW") ?: "SLOW"
+                val delayMs = getScrollDelayMs()
+                webView.evaluateJavascript(
+                    "window.pauseAutoScroll = false; if (window.updateScrollConfig) window.updateScrollConfig('$mode', $delayMs);",
+                    null
+                )
+                logEvent("SCROLL", "Auto-scroll resumed by user")
+                updateLiveStatusBanner()
+            }
+        }
+
         findViewById<MaterialButton>(R.id.btnStopFullPage).setOnClickListener {
             isFullPageMode = false
+            isScrollPaused = false
             isCapturingActive = false
             allowDuplicatesForCurrentBatch = false
             skipDuplicatesForCurrentBatch = false
             allowNextSingleDuplicateOnce = false
-            webView.evaluateJavascript("window.stopAutoScroll = true;", null)
+            btnPauseResumeScroll.isEnabled = false
+            btnPauseResumeScroll.text = "Pause"
+            webView.evaluateJavascript("window.stopAutoScroll = true; window.pauseAutoScroll = false;", null)
             logEvent("FULL_PAGE", "Stopped full page capture for @$activeFolder")
-            tvStatus.text = "Stopped full-page capture for @$activeFolder."
+            tvStatus.text = "Stopped full-page capture. Verified: $batchVerifiedCount | Failed: $batchFailedCount | Duplicates Skipped: $batchSkippedCount"
+        }
+
+        // Free-Browse / Current Page Capture Controls (DMs, Reposts, Bookmarks, Any Page)
+        findViewById<MaterialButton>(R.id.btnStartBrowseCapture).setOnClickListener {
+            resetBatchCounters()
+            isFullPageMode = false
+            isScrollPaused = false
+            isBrowseCaptureMode = true
+            isCapturingActive = true
+            allowDuplicatesForCurrentBatch = false
+            skipDuplicatesForCurrentBatch = false
+            allowNextSingleDuplicateOnce = false
+            batchDiscoveredKeys.clear()
+            btnPauseResumeScroll.isEnabled = false
+            btnPauseResumeScroll.text = "Pause"
+
+            updateBrowseContextFromWebView(webView.url)
+            logEvent("BROWSE_CAPTURE", "Started Current Page capture in folder '$activeFolder' (${webView.url})")
+            webView.evaluateJavascript(
+                "window.stopAutoScroll = true; if (window.scanCurrentPageMedia) window.scanCurrentPageMedia();",
+                null
+            )
+            updateLiveStatusBanner()
+        }
+
+        findViewById<MaterialButton>(R.id.btnScanCurrentDom).setOnClickListener {
+            if (!isCapturingActive) {
+                resetBatchCounters()
+                isFullPageMode = false
+                isScrollPaused = false
+                isBrowseCaptureMode = true
+                isCapturingActive = true
+                allowDuplicatesForCurrentBatch = false
+                skipDuplicatesForCurrentBatch = false
+                allowNextSingleDuplicateOnce = false
+                batchDiscoveredKeys.clear()
+            }
+            updateBrowseContextFromWebView(webView.url)
+            webView.evaluateJavascript(
+                "if (window.scanCurrentPageMedia) window.scanCurrentPageMedia();",
+                null
+            )
+            Toast.makeText(this, "Scanning current page media...", Toast.LENGTH_SHORT).show()
+        }
+
+        findViewById<MaterialButton>(R.id.btnStopBrowseCapture).setOnClickListener {
+            isBrowseCaptureMode = false
+            isCapturingActive = false
+            allowDuplicatesForCurrentBatch = false
+            skipDuplicatesForCurrentBatch = false
+            allowNextSingleDuplicateOnce = false
+            logEvent("BROWSE_CAPTURE", "Stopped Current Page capture")
+            tvStatus.text = "Stopped page capture. Verified: $batchVerifiedCount | Failed: $batchFailedCount | Duplicates Skipped: $batchSkippedCount"
         }
 
         findViewById<MaterialButton>(R.id.btnDuplicatePrompt).setOnClickListener {
             showManualDuplicatePolicyDialog()
+        }
+    }
+
+    private fun updateBrowseContextFromWebView(currentUrl: String?) {
+        val url = currentUrl.orEmpty()
+        activeFolder = extractFolderName(url)
+        tvFolderTarget.text = "Saving to: Downloads/XMedia/$activeFolder/Videos & Pictures"
+        if (::tvBrowsePageInfo.isInitialized) {
+            val shortUrl = url.removePrefix("https://").take(46)
+            tvBrowsePageInfo.text = if (shortUrl.isNotBlank()) {
+                "Page: $shortUrl -> Folder: XMedia/$activeFolder"
+            } else {
+                "Navigate freely below (Reposts, DMs, Bookmarks, Profiles), then tap Capture Page."
+            }
         }
     }
 
@@ -1229,14 +1675,17 @@ class MainActivity : AppCompatActivity() {
     private fun extractFolderName(url: String): String {
         return try {
             val uri = Uri.parse(url)
-            val firstSegment = uri.pathSegments.firstOrNull()?.trim()?.removePrefix("@")
-            if (!firstSegment.isNullOrBlank() &&
-                !reservedPaths.contains(firstSegment.lowercase()) &&
-                firstSegment.matches(Regex("^[A-Za-z0-9_]{1,30}$"))
-            ) {
-                firstSegment
-            } else {
-                "Link"
+            val segments = uri.pathSegments
+            val firstSegment = segments.firstOrNull()?.trim()?.removePrefix("@") ?: return "Link"
+            val lower = firstSegment.lowercase()
+
+            when {
+                lower == "messages" -> "DMs"
+                lower == "i" && segments.getOrNull(1)?.equals("bookmarks", ignoreCase = true) == true -> "Bookmarks"
+                lower == "explore" || lower == "search" -> "Explore"
+                lower == "home" -> "Home"
+                !reservedPaths.contains(lower) && firstSegment.matches(Regex("^[A-Za-z0-9_]{1,30}$")) -> firstSegment
+                else -> "Link"
             }
         } catch (_: Exception) {
             "Link"
@@ -1244,12 +1693,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun processBatchLinks(links: List<String>) {
+        // Reset ONLY the Download tab's batch counters; keep Queue items untouched
+        resetBatchCounters()
         isFullPageMode = false
+        isScrollPaused = false
+        isBrowseCaptureMode = false
         isCapturingActive = true
         allowDuplicatesForCurrentBatch = false
         skipDuplicatesForCurrentBatch = false
         allowNextSingleDuplicateOnce = false
         batchDiscoveredKeys.clear()
+        btnPauseResumeScroll.isEnabled = false
+        btnPauseResumeScroll.text = "Pause"
 
         logEvent("BATCH", "Starting batch of ${links.size} links")
 
@@ -1282,6 +1737,7 @@ class MainActivity : AppCompatActivity() {
     private fun startVerifiedDownloadTask(
         canonicalKey: String,
         mediaUrl: String,
+        thumbnailUrl: String?,
         folder: String,
         type: String,
         fileName: String,
@@ -1289,12 +1745,16 @@ class MainActivity : AppCompatActivity() {
         duplicateCopyNumber: Int
     ) {
         val now = System.currentTimeMillis()
+        val entryBatchId = currentBatchId
 
         if (isDeviceStorageCriticallyLow()) {
             inFlightKeys.remove(canonicalKey)
+            batchFailedCount++
             val failedEntry = QueueEntry(
+                batchId = entryBatchId,
                 mediaKey = canonicalKey,
                 url = mediaUrl,
+                thumbnailUrl = thumbnailUrl,
                 fileName = fileName,
                 folder = folder,
                 type = type,
@@ -1313,8 +1773,10 @@ class MainActivity : AppCompatActivity() {
 
         inFlightKeys.add(canonicalKey)
         val queueEntry = QueueEntry(
+            batchId = entryBatchId,
             mediaKey = canonicalKey,
             url = mediaUrl,
+            thumbnailUrl = thumbnailUrl,
             fileName = fileName,
             folder = folder,
             type = type,
@@ -1334,11 +1796,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun retrySingleEntry(entry: QueueEntry) {
+        if (entry.status == "FAILED" && entry.batchId == currentBatchId && batchFailedCount > 0) {
+            batchFailedCount--
+        }
         inFlightKeys.add(entry.mediaKey)
         entry.status = "VERIFYING"
         entry.detailMessage = "Retrying download..."
         entry.isStorageError = false
         entry.timestamp = System.currentTimeMillis()
+        updateLiveStatusBanner()
         if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
 
         val downloadId = enqueueSortedDownload(entry.url, entry.type, entry.folder, entry.fileName)
@@ -1413,6 +1879,9 @@ class MainActivity : AppCompatActivity() {
                             withContext(Dispatchers.Main) {
                                 if (verifiedSize > 0L && nameMatches) {
                                     inFlightKeys.remove(entry.mediaKey)
+                                    if (entry.batchId == currentBatchId) {
+                                        batchVerifiedCount++
+                                    }
                                     entry.status = "SAVED"
                                     entry.isStorageError = false
                                     entry.detailMessage = "Verified (${formatBytes(verifiedSize)})"
@@ -1526,6 +1995,9 @@ class MainActivity : AppCompatActivity() {
 
         if (isStorageFull) {
             inFlightKeys.remove(entry.mediaKey)
+            if (entry.batchId == currentBatchId) {
+                batchFailedCount++
+            }
             handleStorageCapacityFailure(entry)
             updateLiveStatusBanner()
             if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
@@ -1545,20 +2017,22 @@ class MainActivity : AppCompatActivity() {
             }
         } else {
             inFlightKeys.remove(entry.mediaKey)
+            if (entry.batchId == currentBatchId) {
+                batchFailedCount++
+            }
             updateLiveStatusBanner()
             if (tabQueue.visibility == View.VISIBLE) renderQueueUI()
         }
     }
 
     private fun updateLiveStatusBanner() {
-        val savedCount = queueEntries.count { it.status == "SAVED" }
-        val failedCount = queueEntries.count { it.status == "FAILED" }
-        val skippedCount = queueEntries.count { it.status == "SKIPPED" }
-        tvStatus.text = "Verified: $savedCount | Failed: $failedCount | Duplicates Skipped: $skippedCount (@$activeFolder)"
+        val pausedTag = if (isFullPageMode && isScrollPaused) " [PAUSED]" else ""
+        tvStatus.text =
+            "Verified: $batchVerifiedCount | Failed: $batchFailedCount | Duplicates Skipped: $batchSkippedCount (@$activeFolder)$pausedTag"
     }
 
     // =========================================================================
-    // 7. WEBVIEW & 4K / ORIGINAL MEDIA INTERCEPTOR
+    // 10. WEBVIEW & 4K / ORIGINAL MEDIA INTERCEPTOR (XHR + FETCH + DOM/DMs)
     // =========================================================================
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
@@ -1592,18 +2066,37 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                if (isBrowseCaptureMode) {
+                    updateBrowseContextFromWebView(url)
+                    view?.evaluateJavascript(
+                        "if (window.scanCurrentPageMedia) window.scanCurrentPageMedia();",
+                        null
+                    )
+                } else if (panelBrowse.visibility == View.VISIBLE) {
+                    updateBrowseContextFromWebView(url)
+                }
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 CookieManager.getInstance().flush()
                 currentPageFinished = true
 
+                if (isBrowseCaptureMode || panelBrowse.visibility == View.VISIBLE) {
+                    updateBrowseContextFromWebView(url)
+                }
+
                 val shouldStop = if (isFullPageMode) "false" else "true"
+                val shouldPause = if (isScrollPaused) "true" else "false"
                 val scrollMode = prefs.getString("scroll_mode", "SLOW") ?: "SLOW"
                 val scrollMs = getScrollDelayMs()
 
                 val injectorScript = """
                     (function() {
                         window.stopAutoScroll = $shouldStop;
+                        window.pauseAutoScroll = $shouldPause;
                         window.scrollMode = '$scrollMode';
                         window.scrollDelayMs = $scrollMs;
                         if (!window.dispatchedMediaKeys) {
@@ -1617,6 +2110,9 @@ class MainActivity : AppCompatActivity() {
                             window.scrollTimer = setInterval(() => {
                                 if (window.stopAutoScroll) {
                                     clearInterval(window.scrollTimer);
+                                    return;
+                                }
+                                if (window.pauseAutoScroll) {
                                     return;
                                 }
                                 if (window.scrollMode === 'END') {
@@ -1636,6 +2132,15 @@ class MainActivity : AppCompatActivity() {
                         function extractFromPayload(text) {
                             if (!text || typeof text !== 'string') return;
 
+                            // Collect video poster thumbnails if present in JSON
+                            const thumbMap = {};
+                            const thumbRegex = /https:\/\/pbs\.twimg\.com\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/(\d+)\/[^"\\\s]+\.(?:jpg|png|webp)/g;
+                            let tm;
+                            while ((tm = thumbRegex.exec(text)) !== null) {
+                                thumbMap[tm[1]] = tm[0].replace(/\\\//g, '/');
+                            }
+
+                            // 1. Original / 4K Photos
                             const imgRegex = /https:\/\/pbs\.twimg\.com\/media\/([A-Za-z0-9_-]+)(?:\.(jpg|png|webp)|\?format=(jpg|png|webp))/g;
                             let m;
                             while ((m = imgRegex.exec(text)) !== null) {
@@ -1645,10 +2150,12 @@ class MainActivity : AppCompatActivity() {
                                 if (!window.dispatchedMediaKeys.has(key)) {
                                     window.dispatchedMediaKeys.add(key);
                                     const orig4kUrl = "https://pbs.twimg.com/media/" + mediaId + "?format=" + ext + "&name=orig";
-                                    AndroidBridge.onMediaFound(orig4kUrl, "image");
+                                    const thumbUrl = "https://pbs.twimg.com/media/" + mediaId + "?format=" + ext + "&name=small";
+                                    AndroidBridge.onMediaFound(orig4kUrl, "image", thumbUrl);
                                 }
                             }
 
+                            // 2. Highest-bitrate MP4 videos
                             const vidMatches = text.match(/https:\/\/video\.twimg\.com\/[^"\\\s]+\.mp4[^"\\\s]*/g) || [];
                             const bestById = {};
                             vidMatches.forEach(raw => {
@@ -1658,17 +2165,36 @@ class MainActivity : AppCompatActivity() {
                                 const resMatch = clean.match(/\/(\d+)x(\d+)\//);
                                 const score = resMatch ? (parseInt(resMatch[1]) * parseInt(resMatch[2])) : 1;
                                 if (!bestById[key] || score > bestById[key].score) {
-                                    bestById[key] = { id: key, url: clean, score: score };
+                                    bestById[key] = { id: key, url: clean, score: score, thumb: thumbMap[key] || "" };
                                 }
                             });
                             Object.values(bestById).forEach(item => {
                                 const vKey = 'vid:' + item.id;
                                 if (!window.dispatchedMediaKeys.has(vKey)) {
                                     window.dispatchedMediaKeys.add(vKey);
-                                    AndroidBridge.onMediaFound(item.url, "video");
+                                    AndroidBridge.onMediaFound(item.url, "video", item.thumb);
                                 }
                             });
                         }
+
+                        // Scan current DOM & already-loaded network resources (ideal for DMs, Reposts & Current Page)
+                        window.scanCurrentPageMedia = function() {
+                            try {
+                                document.querySelectorAll('img[src*="pbs.twimg.com/media/"]').forEach(img => {
+                                    extractFromPayload(img.src);
+                                });
+                                document.querySelectorAll('video').forEach(v => {
+                                    if (v.src) extractFromPayload(v.src);
+                                    v.querySelectorAll('source').forEach(s => {
+                                        if (s.src) extractFromPayload(s.src);
+                                    });
+                                });
+                                if (window.performance && performance.getEntriesByType) {
+                                    const urls = performance.getEntriesByType('resource').map(r => r.name).join('\n');
+                                    extractFromPayload(urls);
+                                }
+                            } catch (e) {}
+                        };
 
                         if (!window.xHookInstalled) {
                             window.xHookInstalled = true;
@@ -1692,6 +2218,9 @@ class MainActivity : AppCompatActivity() {
                             };
                         }
 
+                        if ($isBrowseCaptureMode) {
+                            window.scanCurrentPageMedia();
+                        }
                         startOrRestartScrollTimer();
                     })();
                 """.trimIndent()
@@ -1704,7 +2233,7 @@ class MainActivity : AppCompatActivity() {
 
     inner class MediaBridge {
         @JavascriptInterface
-        fun onMediaFound(mediaUrl: String, type: String) {
+        fun onMediaFound(mediaUrl: String, type: String, thumbnailUrl: String?) {
             if (!isCapturingActive) return
 
             if (type == "video" && !prefs.getBoolean("download_videos", true)) return
@@ -1723,6 +2252,7 @@ class MainActivity : AppCompatActivity() {
                 type = type,
                 duplicateCopyNumber = 0
             )
+            val cleanThumb = thumbnailUrl?.takeIf { it.isNotBlank() }
 
             runOnUiThread {
                 if (inFlightKeys.contains(canonicalKey)) return@runOnUiThread
@@ -1750,6 +2280,7 @@ class MainActivity : AppCompatActivity() {
                     val pendingItem = PendingDuplicateItem(
                         mediaKey = canonicalKey,
                         mediaUrl = mediaUrl,
+                        thumbnailUrl = cleanThumb,
                         folder = targetFolder,
                         type = type,
                         existingRecord = existingRecord
@@ -1776,6 +2307,7 @@ class MainActivity : AppCompatActivity() {
                 startVerifiedDownloadTask(
                     canonicalKey = canonicalKey,
                     mediaUrl = mediaUrl,
+                    thumbnailUrl = cleanThumb,
                     folder = targetFolder,
                     type = type,
                     fileName = deterministicName,
