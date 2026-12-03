@@ -40,7 +40,7 @@
         android:layout_weight="1">
 
         <!-- =============================================================== -->
-        <!-- TAB 1: DOWNLOAD (LINKS + FULL PAGE + BROWSE CURRENT PAGE)       -->
+        <!-- TAB 1: DOWNLOAD (LINKS + FULL PAGE + CURRENT PAGE)              -->
         <!-- =============================================================== -->
         <LinearLayout
             android:id="@+id/tabDownload"
@@ -279,7 +279,7 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- Mode 3: Free Browse / Current Page Capture Panel (DMs, Reposts, Bookmarks, Any Page) -->
+            <!-- Mode 3: Current Page Auto-Scroll / Jump Download Panel -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/panelBrowse"
                 android:layout_width="match_parent"
@@ -299,9 +299,68 @@
                         android:id="@+id/tvBrowsePageInfo"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:text="Navigate freely below (Reposts, DMs, Bookmarks, Profiles), then tap Capture Page."
-                        android:textSize="12sp" />
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="Current Page: https://x.com/home -> Folder: XMedia/Home"
+                        android:textSize="12sp"
+                        android:textStyle="bold" />
 
+                    <!-- Scroll Mode & Custom Delay Row (Mirrors Full Page) -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="6dp"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal">
+
+                        <com.google.android.material.button.MaterialButtonToggleGroup
+                            android:id="@+id/browseScrollModeGroup"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1.5"
+                            app:singleSelection="true"
+                            app:selectionRequired="true"
+                            app:checkedButton="@id/btnBrowseScrollSlow">
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnBrowseScrollSlow"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="36dp"
+                                android:layout_weight="1"
+                                android:text="Slow Scroll"
+                                android:textSize="11sp" />
+
+                            <com.google.android.material.button.MaterialButton
+                                android:id="@+id/btnBrowseScrollEnd"
+                                style="@style/Widget.Material3.Button.OutlinedButton"
+                                android:layout_width="0dp"
+                                android:layout_height="36dp"
+                                android:layout_weight="1"
+                                android:text="Jump End"
+                                android:textSize="11sp" />
+                        </com.google.android.material.button.MaterialButtonToggleGroup>
+
+                        <com.google.android.material.textfield.TextInputLayout
+                            style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_marginStart="6dp"
+                            android:layout_weight="0.8"
+                            android:hint="Delay (s)">
+
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/etBrowseCustomDelay"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:inputType="numberDecimal"
+                                android:singleLine="true"
+                                android:text="2.5"
+                                android:textSize="12sp" />
+                        </com.google.android.material.textfield.TextInputLayout>
+                    </LinearLayout>
+
+                    <!-- Start / Pause-Resume / Stop Row (Mirrors Full Page) -->
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -313,18 +372,19 @@
                             android:layout_width="0dp"
                             android:layout_height="38dp"
                             android:layout_marginEnd="6dp"
-                            android:layout_weight="1.2"
-                            android:text="Capture Page"
+                            android:layout_weight="1"
+                            android:text="Start"
                             android:textSize="12sp" />
 
                         <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnScanCurrentDom"
+                            android:id="@+id/btnPauseResumeBrowseScroll"
                             style="@style/Widget.Material3.Button.OutlinedButton"
                             android:layout_width="0dp"
                             android:layout_height="38dp"
                             android:layout_marginEnd="6dp"
                             android:layout_weight="1"
-                            android:text="Scan Now"
+                            android:enabled="false"
+                            android:text="Pause"
                             android:textSize="12sp" />
 
                         <com.google.android.material.button.MaterialButton
@@ -332,7 +392,7 @@
                             style="@style/Widget.Material3.Button.OutlinedButton"
                             android:layout_width="0dp"
                             android:layout_height="38dp"
-                            android:layout_weight="0.8"
+                            android:layout_weight="1"
                             android:text="Stop"
                             android:textSize="12sp" />
                     </LinearLayout>
@@ -605,7 +665,7 @@
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:text="Full-Page Scrolling Behavior"
+                            android:text="Full-Page &amp; Current-Page Scrolling Behavior"
                             android:textSize="14sp"
                             android:textStyle="bold" />
 
