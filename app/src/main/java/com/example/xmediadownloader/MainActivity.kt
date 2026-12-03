@@ -80,8 +80,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etMultiLinks: TextInputEditText
     private lateinit var etProfileUrl: TextInputEditText
     private lateinit var etCustomDelay: TextInputEditText
+    private lateinit var etBrowseCustomDelay: TextInputEditText
     private lateinit var scrollModeGroup: MaterialButtonToggleGroup
+    private lateinit var browseScrollModeGroup: MaterialButtonToggleGroup
     private lateinit var btnPauseResumeScroll: MaterialButton
+    private lateinit var btnPauseResumeBrowseScroll: MaterialButton
     private lateinit var tvBrowsePageInfo: TextView
     private lateinit var tvStatus: TextView
     private lateinit var tvFolderTarget: TextView
@@ -121,6 +124,7 @@ class MainActivity : AppCompatActivity() {
     private var isCapturingActive = false
     private var currentPageFinished = false
     private var isSyncingDelayInputs = false
+    private var isSyncingScrollMode = false
 
     // Download-Tab Batch/Operation Counters (reset automatically on each new batch/operation)
     private var currentBatchId = 0
@@ -228,7 +232,7 @@ class MainActivity : AppCompatActivity() {
                     appendLine("==================================================")
                     appendLine("FATAL CRASH AT: $ts")
                     appendLine("Thread: ${thread.name}")
-                    appendLine("Active Folder: $activeFolder | FullPageMode: $isFullPageMode")
+                    appendLine("Active Folder: $activeFolder | FullPage: $isFullPageMode | CurrentPage: $isBrowseCaptureMode")
                     appendLine("Android SDK: ${Build.VERSION.SDK_INT} (${Build.MODEL})")
                     appendLine(sw.toString())
                     appendLine("==================================================")
@@ -311,9 +315,6 @@ class MainActivity : AppCompatActivity() {
     // =========================================================================
     // 2. BATCH COUNTERS vs QUEUE VIEW CLEAR & DETERMINISTIC NAMING
     // =========================================================================
-    /**
-     * Resets ONLY the Download tab's batch/operation counters without clearing the Queue tab.
-     */
     private fun resetBatchCounters() {
         currentBatchId++
         batchVerifiedCount = 0
@@ -322,10 +323,6 @@ class MainActivity : AppCompatActivity() {
         updateLiveStatusBanner()
     }
 
-    /**
-     * Clears the Queue tab list, removes all item views, evicts all cached thumbnails,
-     * and resets the Queue tab's counters to 0 (preserving permanent anti-duplication history).
-     */
     private fun clearQueueViewAndThumbnails() {
         queueViewGeneration++
         queueEntries.clear()
@@ -750,17 +747,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun executeDeleteAllData() {
-        // 1. Stop any running batch, browse capture, or scrolling
-        isFullPageMode = false
-        isScrollPaused = false
-        isBrowseCaptureMode = false
-        isCapturingActive = false
-        allowDuplicatesForCurrentBatch = false
-        skipDuplicatesForCurrentBatch = false
-        allowNextSingleDuplicateOnce = false
-        btnPauseResumeScroll.isEnabled = false
-        btnPauseResumeScroll.text = "Pause"
-        webView.evaluateJavascript("window.stopAutoScroll = true; window.pauseAutoScroll = false;", null)
+        // 1. Stop any running batch, current-page capture, or scrolling
+        stopAllScrollingAndCaptureState()
 
         // 2. Clear in-memory maps, queues, thumbnail cache & counters
         downloadedHistoryMap.clear()
@@ -789,16 +777,12 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             val deletedCount = deleteXMediaFromDeviceStorage()
             withContext(Dispatchers.Main) {
-                isSyncingDelayInputs = true
+                setScrollModeSynced("SLOW", applyToWebView = false)
+                setDelaySynced(2.5f, applyToWebView = false)
                 switchAutoRetry.isChecked = true
                 switchDownloadVideos.isChecked = true
                 switchDownloadPictures.isChecked = true
                 duplicatePolicyGroup.check(R.id.btnDupNo)
-                scrollModeGroup.check(R.id.btnScrollSlow)
-                settingsScrollModeGroup.check(R.id.btnSettingsScrollSlow)
-                etCustomDelay.setText("2.5")
-                etSettingsCustomDelay.setText("2.5")
-                isSyncingDelayInputs = false
 
                 refreshLogsUI()
                 Toast.makeText(
@@ -959,7 +943,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 6. UI BINDING, SCROLL CONTROLS & NAVIGATION
+    // 6. UI BINDING, SCROLL CONTROLS (SYNCED ACROSS FULL PAGE, CURRENT PAGE & SETTINGS)
     // =========================================================================
     private fun bindViews() {
         tabDownload = findViewById(R.id.tabDownload)
@@ -972,8 +956,11 @@ class MainActivity : AppCompatActivity() {
         etMultiLinks = findViewById(R.id.etMultiLinks)
         etProfileUrl = findViewById(R.id.etProfileUrl)
         etCustomDelay = findViewById(R.id.etCustomDelay)
+        etBrowseCustomDelay = findViewById(R.id.etBrowseCustomDelay)
         scrollModeGroup = findViewById(R.id.scrollModeGroup)
+        browseScrollModeGroup = findViewById(R.id.browseScrollModeGroup)
         btnPauseResumeScroll = findViewById(R.id.btnPauseResumeScroll)
+        btnPauseResumeBrowseScroll = findViewById(R.id.btnPauseResumeBrowseScroll)
         tvBrowsePageInfo = findViewById(R.id.tvBrowsePageInfo)
         tvStatus = findViewById(R.id.tvStatus)
         tvFolderTarget = findViewById(R.id.tvFolderTarget)
@@ -995,6 +982,36 @@ class MainActivity : AppCompatActivity() {
     private fun getScrollDelayMs(): Long {
         val sec = prefs.getFloat("scroll_delay_sec", 2.5f).coerceIn(0.3f, 60.0f)
         return (sec * 1000f).toLong()
+    }
+
+    private fun setScrollModeSynced(mode: String, applyToWebView: Boolean = true) {
+        if (isSyncingScrollMode) return
+        isSyncingScrollMode = true
+        prefs.edit().putString("scroll_mode", mode).apply()
+        scrollModeGroup.check(if (mode == "END") R.id.btnScrollEnd else R.id.btnScrollSlow)
+        browseScrollModeGroup.check(if (mode == "END") R.id.btnBrowseScrollEnd else R.id.btnBrowseScrollSlow)
+        settingsScrollModeGroup.check(if (mode == "END") R.id.btnSettingsScrollEnd else R.id.btnSettingsScrollSlow)
+        isSyncingScrollMode = false
+
+        if (applyToWebView) {
+            applyLiveScrollConfigToWebView()
+            logEvent("SCROLL", "Scroll mode set to $mode")
+        }
+    }
+
+    private fun setDelaySynced(value: Float, sourceView: View? = null, applyToWebView: Boolean = true) {
+        if (isSyncingDelayInputs) return
+        isSyncingDelayInputs = true
+        prefs.edit().putFloat("scroll_delay_sec", value).apply()
+        val formatted = value.toString()
+        if (sourceView != etCustomDelay) etCustomDelay.setText(formatted)
+        if (sourceView != etBrowseCustomDelay) etBrowseCustomDelay.setText(formatted)
+        if (sourceView != etSettingsCustomDelay) etSettingsCustomDelay.setText(formatted)
+        isSyncingDelayInputs = false
+
+        if (applyToWebView) {
+            applyLiveScrollConfigToWebView()
+        }
     }
 
     private fun applyLiveScrollConfigToWebView() {
@@ -1081,7 +1098,6 @@ class MainActivity : AppCompatActivity() {
             retryAllFailedDownloads()
         }
 
-        // Manual reset of Queue items, Queue counters, rendered views, and cached thumbnails
         findViewById<MaterialButton>(R.id.btnClearQueueList).setOnClickListener {
             clearQueueViewAndThumbnails()
             Toast.makeText(this, "Queue view, thumbnails, and queue counters cleared", Toast.LENGTH_SHORT).show()
@@ -1089,7 +1105,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 7. QUEUE UI WITH PHOTO & VIDEO THUMBNAILS (OWN QUEUE ITEM COUNTS)
+    // 7. QUEUE UI WITH PHOTO & VIDEO THUMBNAILS
     // =========================================================================
     private fun renderQueueUI() {
         val queueVerified = queueEntries.count { it.status == "SAVED" }
@@ -1250,11 +1266,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun decodeEntryThumbnail(entry: QueueEntry): Bitmap? {
-        // 1. Try decoding from saved local file in Downloads/XMedia/<folder>/<Videos|Pictures>/
         val localBmp = decodeLocalSavedThumbnail(entry)
         if (localBmp != null) return localBmp
 
-        // 2. Fallback: fetch lightweight preview thumbnail from X CDN URL
         val previewUrl = when {
             !entry.thumbnailUrl.isNullOrBlank() -> entry.thumbnailUrl
             entry.type == "image" -> entry.url.replace("name=orig", "name=small")
@@ -1390,40 +1404,37 @@ class MainActivity : AppCompatActivity() {
         }
 
         val savedScrollMode = prefs.getString("scroll_mode", "SLOW") ?: "SLOW"
-        scrollModeGroup.check(if (savedScrollMode == "END") R.id.btnScrollEnd else R.id.btnScrollSlow)
-        settingsScrollModeGroup.check(if (savedScrollMode == "END") R.id.btnSettingsScrollEnd else R.id.btnSettingsScrollSlow)
+        setScrollModeSynced(savedScrollMode, applyToWebView = false)
 
         scrollModeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
-            val mode = if (checkedId == R.id.btnScrollEnd) "END" else "SLOW"
-            prefs.edit().putString("scroll_mode", mode).apply()
-            settingsScrollModeGroup.check(if (mode == "END") R.id.btnSettingsScrollEnd else R.id.btnSettingsScrollSlow)
-            applyLiveScrollConfigToWebView()
-            logEvent("SCROLL", "Scroll mode set to $mode")
+            setScrollModeSynced(if (checkedId == R.id.btnScrollEnd) "END" else "SLOW")
+        }
+
+        browseScrollModeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            setScrollModeSynced(if (checkedId == R.id.btnBrowseScrollEnd) "END" else "SLOW")
         }
 
         settingsScrollModeGroup.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
-            val mode = if (checkedId == R.id.btnScrollEnd) "END" else "SLOW"
-            prefs.edit().putString("scroll_mode", mode).apply()
-            scrollModeGroup.check(if (mode == "END") R.id.btnScrollEnd else R.id.btnScrollSlow)
-            applyLiveScrollConfigToWebView()
-            logEvent("SCROLL", "Scroll mode set to $mode")
+            setScrollModeSynced(if (checkedId == R.id.btnSettingsScrollEnd) "END" else "SLOW")
         }
 
         val savedDelay = prefs.getFloat("scroll_delay_sec", 2.5f)
-        etCustomDelay.setText(savedDelay.toString())
-        etSettingsCustomDelay.setText(savedDelay.toString())
+        setDelaySynced(savedDelay, applyToWebView = false)
 
         etCustomDelay.doAfterTextChanged { editable ->
-            if (isSyncingDelayInputs) return@doAfterTextChanged
             val value = editable?.toString()?.toFloatOrNull()
             if (value != null && value >= 0.3f) {
-                prefs.edit().putFloat("scroll_delay_sec", value).apply()
-                isSyncingDelayInputs = true
-                etSettingsCustomDelay.setText(value.toString())
-                isSyncingDelayInputs = false
-                applyLiveScrollConfigToWebView()
+                setDelaySynced(value, sourceView = etCustomDelay)
+            }
+        }
+
+        etBrowseCustomDelay.doAfterTextChanged { editable ->
+            val value = editable?.toString()?.toFloatOrNull()
+            if (value != null && value >= 0.3f) {
+                setDelaySynced(value, sourceView = etBrowseCustomDelay)
             }
         }
 
@@ -1433,11 +1444,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Enter a delay of at least 0.3 seconds", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            prefs.edit().putFloat("scroll_delay_sec", value).apply()
-            isSyncingDelayInputs = true
-            etCustomDelay.setText(value.toString())
-            isSyncingDelayInputs = false
-            applyLiveScrollConfigToWebView()
+            setDelaySynced(value, sourceView = etSettingsCustomDelay)
             Toast.makeText(this, "Scroll delay set to ${value}s", Toast.LENGTH_SHORT).show()
         }
 
@@ -1473,17 +1480,50 @@ class MainActivity : AppCompatActivity() {
     }
 
     // =========================================================================
-    // 9. DOWNLOAD, PAUSE/RESUME SCROLL, FREE-BROWSE & VERIFICATION ENGINE
+    // 9. DOWNLOAD, FULL PAGE & CURRENT PAGE (SCROLL/JUMP/PAUSE/RESUME/DELAY)
     // =========================================================================
+    private fun stopAllScrollingAndCaptureState() {
+        isFullPageMode = false
+        isBrowseCaptureMode = false
+        isScrollPaused = false
+        isCapturingActive = false
+        allowDuplicatesForCurrentBatch = false
+        skipDuplicatesForCurrentBatch = false
+        allowNextSingleDuplicateOnce = false
+        btnPauseResumeScroll.isEnabled = false
+        btnPauseResumeScroll.text = "Pause"
+        btnPauseResumeBrowseScroll.isEnabled = false
+        btnPauseResumeBrowseScroll.text = "Pause"
+        webView.evaluateJavascript("window.stopAutoScroll = true; window.pauseAutoScroll = false;", null)
+    }
+
+    private fun togglePauseResumeScroll() {
+        if (!isFullPageMode && !isBrowseCaptureMode) return
+        isScrollPaused = !isScrollPaused
+        if (isScrollPaused) {
+            if (isFullPageMode) btnPauseResumeScroll.text = "Resume"
+            if (isBrowseCaptureMode) btnPauseResumeBrowseScroll.text = "Resume"
+            webView.evaluateJavascript("window.pauseAutoScroll = true;", null)
+            logEvent("SCROLL", "Auto-scroll paused by user (capture still active)")
+            tvStatus.text =
+                "Scroll Paused — Verified: $batchVerifiedCount | Failed: $batchFailedCount | Duplicates Skipped: $batchSkippedCount (@$activeFolder)"
+        } else {
+            if (isFullPageMode) btnPauseResumeScroll.text = "Pause"
+            if (isBrowseCaptureMode) btnPauseResumeBrowseScroll.text = "Pause"
+            val mode = prefs.getString("scroll_mode", "SLOW") ?: "SLOW"
+            val delayMs = getScrollDelayMs()
+            webView.evaluateJavascript(
+                "window.pauseAutoScroll = false; if (window.updateScrollConfig) window.updateScrollConfig('$mode', $delayMs);",
+                null
+            )
+            logEvent("SCROLL", "Auto-scroll resumed by user")
+            updateLiveStatusBanner()
+        }
+    }
+
     private fun setupDownloadButtons() {
         findViewById<MaterialButton>(R.id.btnLoginX).setOnClickListener {
-            isCapturingActive = false
-            isFullPageMode = false
-            isScrollPaused = false
-            isBrowseCaptureMode = false
-            btnPauseResumeScroll.isEnabled = false
-            btnPauseResumeScroll.text = "Pause"
-            webView.evaluateJavascript("window.stopAutoScroll = true; window.pauseAutoScroll = false;", null)
+            stopAllScrollingAndCaptureState()
             tvStatus.text = "Sign in to your X account below, then run your download."
             logEvent("AUTH", "User opened X sign-in page")
             webView.loadUrl("https://x.com/i/flow/login")
@@ -1513,6 +1553,7 @@ class MainActivity : AppCompatActivity() {
             processBatchLinks(links)
         }
 
+        // Full Page Start (navigates to specified user/URL and scrolls/jumps)
         findViewById<MaterialButton>(R.id.btnStartFullPage).setOnClickListener {
             var targetUrl = etProfileUrl.text?.toString()?.trim().orEmpty()
             if (targetUrl.isBlank()) {
@@ -1524,14 +1565,13 @@ class MainActivity : AppCompatActivity() {
             }
 
             etCustomDelay.text?.toString()?.toFloatOrNull()?.let { d ->
-                if (d >= 0.3f) prefs.edit().putFloat("scroll_delay_sec", d).apply()
+                if (d >= 0.3f) setDelaySynced(d, sourceView = etCustomDelay, applyToWebView = false)
             }
 
-            // Reset ONLY the Download tab's batch counters; keep Queue items untouched
             resetBatchCounters()
             isFullPageMode = true
-            isScrollPaused = false
             isBrowseCaptureMode = false
+            isScrollPaused = false
             isCapturingActive = true
             allowDuplicatesForCurrentBatch = false
             skipDuplicatesForCurrentBatch = false
@@ -1541,6 +1581,8 @@ class MainActivity : AppCompatActivity() {
 
             btnPauseResumeScroll.isEnabled = true
             btnPauseResumeScroll.text = "Pause"
+            btnPauseResumeBrowseScroll.isEnabled = false
+            btnPauseResumeBrowseScroll.text = "Pause"
 
             val modeLabel = if (prefs.getString("scroll_mode", "SLOW") == "END") "Jump-to-End" else "Slow Scroll"
             logEvent("FULL_PAGE", "Started $modeLabel (${getScrollDelayMs()}ms) for @$activeFolder")
@@ -1549,93 +1591,60 @@ class MainActivity : AppCompatActivity() {
             webView.loadUrl(targetUrl)
         }
 
-        // Pause / Resume scrolling without stopping the active batch/operation
         btnPauseResumeScroll.setOnClickListener {
-            if (!isFullPageMode) return@setOnClickListener
-            isScrollPaused = !isScrollPaused
-            if (isScrollPaused) {
-                btnPauseResumeScroll.text = "Resume"
-                webView.evaluateJavascript("window.pauseAutoScroll = true;", null)
-                logEvent("SCROLL", "Auto-scroll paused by user (capture still active)")
-                tvStatus.text = "Scroll Paused — Verified: $batchVerifiedCount | Failed: $batchFailedCount | Duplicates Skipped: $batchSkippedCount (@$activeFolder)"
-            } else {
-                btnPauseResumeScroll.text = "Pause"
-                val mode = prefs.getString("scroll_mode", "SLOW") ?: "SLOW"
-                val delayMs = getScrollDelayMs()
-                webView.evaluateJavascript(
-                    "window.pauseAutoScroll = false; if (window.updateScrollConfig) window.updateScrollConfig('$mode', $delayMs);",
-                    null
-                )
-                logEvent("SCROLL", "Auto-scroll resumed by user")
-                updateLiveStatusBanner()
-            }
+            togglePauseResumeScroll()
         }
 
         findViewById<MaterialButton>(R.id.btnStopFullPage).setOnClickListener {
-            isFullPageMode = false
-            isScrollPaused = false
-            isCapturingActive = false
-            allowDuplicatesForCurrentBatch = false
-            skipDuplicatesForCurrentBatch = false
-            allowNextSingleDuplicateOnce = false
-            btnPauseResumeScroll.isEnabled = false
-            btnPauseResumeScroll.text = "Pause"
-            webView.evaluateJavascript("window.stopAutoScroll = true; window.pauseAutoScroll = false;", null)
+            stopAllScrollingAndCaptureState()
             logEvent("FULL_PAGE", "Stopped full page capture for @$activeFolder")
-            tvStatus.text = "Stopped full-page capture. Verified: $batchVerifiedCount | Failed: $batchFailedCount | Duplicates Skipped: $batchSkippedCount"
+            tvStatus.text =
+                "Stopped full-page capture. Verified: $batchVerifiedCount | Failed: $batchFailedCount | Duplicates Skipped: $batchSkippedCount"
         }
 
-        // Free-Browse / Current Page Capture Controls (DMs, Reposts, Bookmarks, Any Page)
+        // Current Page Start (same Scroll/Jump/Pause&Resume/Delay engine, operating on the currently displayed page)
         findViewById<MaterialButton>(R.id.btnStartBrowseCapture).setOnClickListener {
+            etBrowseCustomDelay.text?.toString()?.toFloatOrNull()?.let { d ->
+                if (d >= 0.3f) setDelaySynced(d, sourceView = etBrowseCustomDelay, applyToWebView = false)
+            }
+
             resetBatchCounters()
             isFullPageMode = false
-            isScrollPaused = false
             isBrowseCaptureMode = true
+            isScrollPaused = false
             isCapturingActive = true
             allowDuplicatesForCurrentBatch = false
             skipDuplicatesForCurrentBatch = false
             allowNextSingleDuplicateOnce = false
             batchDiscoveredKeys.clear()
+
+            btnPauseResumeBrowseScroll.isEnabled = true
+            btnPauseResumeBrowseScroll.text = "Pause"
             btnPauseResumeScroll.isEnabled = false
             btnPauseResumeScroll.text = "Pause"
 
             updateBrowseContextFromWebView(webView.url)
-            logEvent("BROWSE_CAPTURE", "Started Current Page capture in folder '$activeFolder' (${webView.url})")
+            val modeLabel = if (prefs.getString("scroll_mode", "SLOW") == "END") "Jump-to-End" else "Slow Scroll"
+            logEvent("CURRENT_PAGE", "Started $modeLabel (${getScrollDelayMs()}ms) on current page: ${webView.url} -> XMedia/$activeFolder")
+
+            // Inject/activate scroll + capture directly on the currently displayed page without reloading
             webView.evaluateJavascript(
-                "window.stopAutoScroll = true; if (window.scanCurrentPageMedia) window.scanCurrentPageMedia();",
+                buildWebViewInjectorScript(shouldStop = false, shouldPause = false, scanImmediately = true),
                 null
             )
-            updateLiveStatusBanner()
+            tvStatus.text =
+                "Running Current Page ($modeLabel, ${prefs.getFloat("scroll_delay_sec", 2.5f)}s) — Verified: 0 | Failed: 0 | Duplicates Skipped: 0 (@$activeFolder)"
         }
 
-        findViewById<MaterialButton>(R.id.btnScanCurrentDom).setOnClickListener {
-            if (!isCapturingActive) {
-                resetBatchCounters()
-                isFullPageMode = false
-                isScrollPaused = false
-                isBrowseCaptureMode = true
-                isCapturingActive = true
-                allowDuplicatesForCurrentBatch = false
-                skipDuplicatesForCurrentBatch = false
-                allowNextSingleDuplicateOnce = false
-                batchDiscoveredKeys.clear()
-            }
-            updateBrowseContextFromWebView(webView.url)
-            webView.evaluateJavascript(
-                "if (window.scanCurrentPageMedia) window.scanCurrentPageMedia();",
-                null
-            )
-            Toast.makeText(this, "Scanning current page media...", Toast.LENGTH_SHORT).show()
+        btnPauseResumeBrowseScroll.setOnClickListener {
+            togglePauseResumeScroll()
         }
 
         findViewById<MaterialButton>(R.id.btnStopBrowseCapture).setOnClickListener {
-            isBrowseCaptureMode = false
-            isCapturingActive = false
-            allowDuplicatesForCurrentBatch = false
-            skipDuplicatesForCurrentBatch = false
-            allowNextSingleDuplicateOnce = false
-            logEvent("BROWSE_CAPTURE", "Stopped Current Page capture")
-            tvStatus.text = "Stopped page capture. Verified: $batchVerifiedCount | Failed: $batchFailedCount | Duplicates Skipped: $batchSkippedCount"
+            stopAllScrollingAndCaptureState()
+            logEvent("CURRENT_PAGE", "Stopped Current Page capture for @$activeFolder")
+            tvStatus.text =
+                "Stopped current-page capture. Verified: $batchVerifiedCount | Failed: $batchFailedCount | Duplicates Skipped: $batchSkippedCount"
         }
 
         findViewById<MaterialButton>(R.id.btnDuplicatePrompt).setOnClickListener {
@@ -1648,11 +1657,11 @@ class MainActivity : AppCompatActivity() {
         activeFolder = extractFolderName(url)
         tvFolderTarget.text = "Saving to: Downloads/XMedia/$activeFolder/Videos & Pictures"
         if (::tvBrowsePageInfo.isInitialized) {
-            val shortUrl = url.removePrefix("https://").take(46)
+            val shortUrl = url.removePrefix("https://").take(42)
             tvBrowsePageInfo.text = if (shortUrl.isNotBlank()) {
-                "Page: $shortUrl -> Folder: XMedia/$activeFolder"
+                "Page: $shortUrl -> XMedia/$activeFolder"
             } else {
-                "Navigate freely below (Reposts, DMs, Bookmarks, Profiles), then tap Capture Page."
+                "Current Page -> Folder: XMedia/$activeFolder"
             }
         }
     }
@@ -1682,6 +1691,8 @@ class MainActivity : AppCompatActivity() {
             when {
                 lower == "messages" -> "DMs"
                 lower == "i" && segments.getOrNull(1)?.equals("bookmarks", ignoreCase = true) == true -> "Bookmarks"
+                lower == "i" && segments.getOrNull(1)?.equals("lists", ignoreCase = true) == true -> "Lists"
+                lower == "i" && segments.getOrNull(1)?.equals("communities", ignoreCase = true) == true -> "Communities"
                 lower == "explore" || lower == "search" -> "Explore"
                 lower == "home" -> "Home"
                 !reservedPaths.contains(lower) && firstSegment.matches(Regex("^[A-Za-z0-9_]{1,30}$")) -> firstSegment
@@ -1693,18 +1704,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun processBatchLinks(links: List<String>) {
-        // Reset ONLY the Download tab's batch counters; keep Queue items untouched
         resetBatchCounters()
-        isFullPageMode = false
-        isScrollPaused = false
-        isBrowseCaptureMode = false
+        stopAllScrollingAndCaptureState()
         isCapturingActive = true
-        allowDuplicatesForCurrentBatch = false
-        skipDuplicatesForCurrentBatch = false
-        allowNextSingleDuplicateOnce = false
         batchDiscoveredKeys.clear()
-        btnPauseResumeScroll.isEnabled = false
-        btnPauseResumeScroll.text = "Pause"
 
         logEvent("BATCH", "Starting batch of ${links.size} links")
 
@@ -2026,14 +2029,161 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateLiveStatusBanner() {
-        val pausedTag = if (isFullPageMode && isScrollPaused) " [PAUSED]" else ""
+        val pausedTag = if ((isFullPageMode || isBrowseCaptureMode) && isScrollPaused) " [PAUSED]" else ""
         tvStatus.text =
             "Verified: $batchVerifiedCount | Failed: $batchFailedCount | Duplicates Skipped: $batchSkippedCount (@$activeFolder)$pausedTag"
     }
 
     // =========================================================================
-    // 10. WEBVIEW & 4K / ORIGINAL MEDIA INTERCEPTOR (XHR + FETCH + DOM/DMs)
+    // 10. WEBVIEW & 4K / ORIGINAL MEDIA INTERCEPTOR (SHARED BY FULL & CURRENT PAGE)
     // =========================================================================
+    private fun buildWebViewInjectorScript(
+        shouldStop: Boolean,
+        shouldPause: Boolean,
+        scanImmediately: Boolean
+    ): String {
+        val stopFlag = if (shouldStop) "true" else "false"
+        val pauseFlag = if (shouldPause) "true" else "false"
+        val scanFlag = if (scanImmediately) "true" else "false"
+        val scrollMode = prefs.getString("scroll_mode", "SLOW") ?: "SLOW"
+        val scrollMs = getScrollDelayMs()
+
+        return """
+            (function() {
+                window.stopAutoScroll = $stopFlag;
+                window.pauseAutoScroll = $pauseFlag;
+                window.scrollMode = '$scrollMode';
+                window.scrollDelayMs = $scrollMs;
+                if (!window.dispatchedMediaKeys) {
+                    window.dispatchedMediaKeys = new Set();
+                }
+
+                function extractFromPayload(text) {
+                    if (!text || typeof text !== 'string') return;
+
+                    // Collect video poster thumbnails if present in JSON
+                    const thumbMap = {};
+                    const thumbRegex = /https:\/\/pbs\.twimg\.com\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/(\d+)\/[^"\\\s]+\.(?:jpg|png|webp)/g;
+                    let tm;
+                    while ((tm = thumbRegex.exec(text)) !== null) {
+                        thumbMap[tm[1]] = tm[0].replace(/\\\//g, '/');
+                    }
+
+                    // 1. Original / 4K Photos
+                    const imgRegex = /https:\/\/pbs\.twimg\.com\/media\/([A-Za-z0-9_-]+)(?:\.(jpg|png|webp)|\?format=(jpg|png|webp))/g;
+                    let m;
+                    while ((m = imgRegex.exec(text)) !== null) {
+                        const mediaId = m[1];
+                        const ext = m[2] || m[3] || 'jpg';
+                        const key = 'img:' + mediaId;
+                        if (!window.dispatchedMediaKeys.has(key)) {
+                            window.dispatchedMediaKeys.add(key);
+                            const orig4kUrl = "https://pbs.twimg.com/media/" + mediaId + "?format=" + ext + "&name=orig";
+                            const thumbUrl = "https://pbs.twimg.com/media/" + mediaId + "?format=" + ext + "&name=small";
+                            AndroidBridge.onMediaFound(orig4kUrl, "image", thumbUrl);
+                        }
+                    }
+
+                    // 2. Highest-bitrate MP4 videos
+                    const vidMatches = text.match(/https:\/\/video\.twimg\.com\/[^"\\\s]+\.mp4[^"\\\s]*/g) || [];
+                    const bestById = {};
+                    vidMatches.forEach(raw => {
+                        const clean = raw.replace(/\\\//g, '/').replace(/\\u0026/g, '&');
+                        const idMatch = clean.match(/\/(?:ext_tw_video|amplify_video|tweet_video|med)\/(\d+)\//);
+                        const key = idMatch ? idMatch[1] : clean;
+                        const resMatch = clean.match(/\/(\d+)x(\d+)\//);
+                        const score = resMatch ? (parseInt(resMatch[1]) * parseInt(resMatch[2])) : 1;
+                        if (!bestById[key] || score > bestById[key].score) {
+                            bestById[key] = { id: key, url: clean, score: score, thumb: thumbMap[key] || "" };
+                        }
+                    });
+                    Object.values(bestById).forEach(item => {
+                        const vKey = 'vid:' + item.id;
+                        if (!window.dispatchedMediaKeys.has(vKey)) {
+                            window.dispatchedMediaKeys.add(vKey);
+                            AndroidBridge.onMediaFound(item.url, "video", item.thumb);
+                        }
+                    });
+                }
+
+                // Scan current DOM & already-loaded network resources (catches already-rendered posts, reposts & DMs)
+                window.scanCurrentPageMedia = function() {
+                    try {
+                        document.querySelectorAll('img[src*="pbs.twimg.com/media/"]').forEach(img => {
+                            extractFromPayload(img.src);
+                        });
+                        document.querySelectorAll('video').forEach(v => {
+                            if (v.src) extractFromPayload(v.src);
+                            v.querySelectorAll('source').forEach(s => {
+                                if (s.src) extractFromPayload(s.src);
+                            });
+                        });
+                        if (window.performance && performance.getEntriesByType) {
+                            const urls = performance.getEntriesByType('resource').map(r => r.name).join('\n');
+                            extractFromPayload(urls);
+                        }
+                    } catch (e) {}
+                };
+
+                function startOrRestartScrollTimer() {
+                    if (window.scrollTimer) clearInterval(window.scrollTimer);
+                    if (window.stopAutoScroll) return;
+
+                    window.scrollTimer = setInterval(() => {
+                        if (window.stopAutoScroll) {
+                            clearInterval(window.scrollTimer);
+                            return;
+                        }
+                        if (window.pauseAutoScroll) {
+                            return;
+                        }
+                        if (window.scrollMode === 'END') {
+                            window.scrollTo(0, Math.max(document.body.scrollHeight, document.documentElement.scrollHeight));
+                        } else {
+                            window.scrollBy(0, window.innerHeight * 1.5);
+                        }
+                        if (window.scanCurrentPageMedia) {
+                            window.scanCurrentPageMedia();
+                        }
+                    }, window.scrollDelayMs);
+                }
+
+                window.updateScrollConfig = function(newMode, newDelayMs) {
+                    window.scrollMode = newMode;
+                    window.scrollDelayMs = newDelayMs;
+                    startOrRestartScrollTimer();
+                };
+
+                if (!window.xHookInstalled) {
+                    window.xHookInstalled = true;
+
+                    const origFetch = window.fetch;
+                    window.fetch = async function() {
+                        const response = await origFetch.apply(this, arguments);
+                        try {
+                            const cloned = response.clone();
+                            cloned.text().then(t => extractFromPayload(t)).catch(() => {});
+                        } catch (e) {}
+                        return response;
+                    };
+
+                    const origOpen = XMLHttpRequest.prototype.open;
+                    XMLHttpRequest.prototype.open = function() {
+                        this.addEventListener('load', function() {
+                            try { extractFromPayload(this.responseText); } catch (e) {}
+                        });
+                        origOpen.apply(this, arguments);
+                    };
+                }
+
+                if ($scanFlag) {
+                    window.scanCurrentPageMedia();
+                }
+                startOrRestartScrollTimer();
+            })();
+        """.trimIndent()
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupWebView() {
         val cookieManager = CookieManager.getInstance()
@@ -2088,142 +2238,12 @@ class MainActivity : AppCompatActivity() {
                     updateBrowseContextFromWebView(url)
                 }
 
-                val shouldStop = if (isFullPageMode) "false" else "true"
-                val shouldPause = if (isScrollPaused) "true" else "false"
-                val scrollMode = prefs.getString("scroll_mode", "SLOW") ?: "SLOW"
-                val scrollMs = getScrollDelayMs()
-
-                val injectorScript = """
-                    (function() {
-                        window.stopAutoScroll = $shouldStop;
-                        window.pauseAutoScroll = $shouldPause;
-                        window.scrollMode = '$scrollMode';
-                        window.scrollDelayMs = $scrollMs;
-                        if (!window.dispatchedMediaKeys) {
-                            window.dispatchedMediaKeys = new Set();
-                        }
-
-                        function startOrRestartScrollTimer() {
-                            if (window.scrollTimer) clearInterval(window.scrollTimer);
-                            if (window.stopAutoScroll) return;
-
-                            window.scrollTimer = setInterval(() => {
-                                if (window.stopAutoScroll) {
-                                    clearInterval(window.scrollTimer);
-                                    return;
-                                }
-                                if (window.pauseAutoScroll) {
-                                    return;
-                                }
-                                if (window.scrollMode === 'END') {
-                                    window.scrollTo(0, Math.max(document.body.scrollHeight, document.documentElement.scrollHeight));
-                                } else {
-                                    window.scrollBy(0, window.innerHeight * 1.5);
-                                }
-                            }, window.scrollDelayMs);
-                        }
-
-                        window.updateScrollConfig = function(newMode, newDelayMs) {
-                            window.scrollMode = newMode;
-                            window.scrollDelayMs = newDelayMs;
-                            startOrRestartScrollTimer();
-                        };
-
-                        function extractFromPayload(text) {
-                            if (!text || typeof text !== 'string') return;
-
-                            // Collect video poster thumbnails if present in JSON
-                            const thumbMap = {};
-                            const thumbRegex = /https:\/\/pbs\.twimg\.com\/(?:ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/(\d+)\/[^"\\\s]+\.(?:jpg|png|webp)/g;
-                            let tm;
-                            while ((tm = thumbRegex.exec(text)) !== null) {
-                                thumbMap[tm[1]] = tm[0].replace(/\\\//g, '/');
-                            }
-
-                            // 1. Original / 4K Photos
-                            const imgRegex = /https:\/\/pbs\.twimg\.com\/media\/([A-Za-z0-9_-]+)(?:\.(jpg|png|webp)|\?format=(jpg|png|webp))/g;
-                            let m;
-                            while ((m = imgRegex.exec(text)) !== null) {
-                                const mediaId = m[1];
-                                const ext = m[2] || m[3] || 'jpg';
-                                const key = 'img:' + mediaId;
-                                if (!window.dispatchedMediaKeys.has(key)) {
-                                    window.dispatchedMediaKeys.add(key);
-                                    const orig4kUrl = "https://pbs.twimg.com/media/" + mediaId + "?format=" + ext + "&name=orig";
-                                    const thumbUrl = "https://pbs.twimg.com/media/" + mediaId + "?format=" + ext + "&name=small";
-                                    AndroidBridge.onMediaFound(orig4kUrl, "image", thumbUrl);
-                                }
-                            }
-
-                            // 2. Highest-bitrate MP4 videos
-                            const vidMatches = text.match(/https:\/\/video\.twimg\.com\/[^"\\\s]+\.mp4[^"\\\s]*/g) || [];
-                            const bestById = {};
-                            vidMatches.forEach(raw => {
-                                const clean = raw.replace(/\\\//g, '/').replace(/\\u0026/g, '&');
-                                const idMatch = clean.match(/\/(?:ext_tw_video|amplify_video|tweet_video|med)\/(\d+)\//);
-                                const key = idMatch ? idMatch[1] : clean;
-                                const resMatch = clean.match(/\/(\d+)x(\d+)\//);
-                                const score = resMatch ? (parseInt(resMatch[1]) * parseInt(resMatch[2])) : 1;
-                                if (!bestById[key] || score > bestById[key].score) {
-                                    bestById[key] = { id: key, url: clean, score: score, thumb: thumbMap[key] || "" };
-                                }
-                            });
-                            Object.values(bestById).forEach(item => {
-                                const vKey = 'vid:' + item.id;
-                                if (!window.dispatchedMediaKeys.has(vKey)) {
-                                    window.dispatchedMediaKeys.add(vKey);
-                                    AndroidBridge.onMediaFound(item.url, "video", item.thumb);
-                                }
-                            });
-                        }
-
-                        // Scan current DOM & already-loaded network resources (ideal for DMs, Reposts & Current Page)
-                        window.scanCurrentPageMedia = function() {
-                            try {
-                                document.querySelectorAll('img[src*="pbs.twimg.com/media/"]').forEach(img => {
-                                    extractFromPayload(img.src);
-                                });
-                                document.querySelectorAll('video').forEach(v => {
-                                    if (v.src) extractFromPayload(v.src);
-                                    v.querySelectorAll('source').forEach(s => {
-                                        if (s.src) extractFromPayload(s.src);
-                                    });
-                                });
-                                if (window.performance && performance.getEntriesByType) {
-                                    const urls = performance.getEntriesByType('resource').map(r => r.name).join('\n');
-                                    extractFromPayload(urls);
-                                }
-                            } catch (e) {}
-                        };
-
-                        if (!window.xHookInstalled) {
-                            window.xHookInstalled = true;
-
-                            const origFetch = window.fetch;
-                            window.fetch = async function() {
-                                const response = await origFetch.apply(this, arguments);
-                                try {
-                                    const cloned = response.clone();
-                                    cloned.text().then(t => extractFromPayload(t)).catch(() => {});
-                                } catch (e) {}
-                                return response;
-                            };
-
-                            const origOpen = XMLHttpRequest.prototype.open;
-                            XMLHttpRequest.prototype.open = function() {
-                                this.addEventListener('load', function() {
-                                    try { extractFromPayload(this.responseText); } catch (e) {}
-                                });
-                                origOpen.apply(this, arguments);
-                            };
-                        }
-
-                        if ($isBrowseCaptureMode) {
-                            window.scanCurrentPageMedia();
-                        }
-                        startOrRestartScrollTimer();
-                    })();
-                """.trimIndent()
+                val isAutoScrollingMode = isFullPageMode || isBrowseCaptureMode
+                val injectorScript = buildWebViewInjectorScript(
+                    shouldStop = !isAutoScrollingMode,
+                    shouldPause = isScrollPaused,
+                    scanImmediately = isBrowseCaptureMode
+                )
                 webView.evaluateJavascript(injectorScript, null)
             }
         }
